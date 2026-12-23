@@ -72,8 +72,15 @@ Bentuk `--rate limit=20` juga diterima.
 
 ## Token dan API key
 
-Diminta saat pertama dijalankan. Enter untuk melewati, tetapi tanpa API key ProjectDiscovery
-temuan tidak diunggah ke dashboard, jadi bobhunter akan menanyakannya lagi di scan berikutnya.
+Semuanya **opsional**. Ditanyakan sekali saat pertama dijalankan; tekan Enter untuk melewati.
+Yang dilewati tidak ditanyakan lagi dan bisa diisi kapan saja dengan `bobhunter --setup`.
+
+| | Dengan API key ProjectDiscovery | Tanpa API key |
+|---|---|---|
+| Scan Nuclei | Jalan penuh | Jalan penuh |
+| Hasil di komputer (`nuclei.csv`) | Ya | Ya |
+| Unggah ke dashboard | Ya, tautannya muncul di ringkasan | Tidak |
+| Sumber subdomain chaos | Dipakai | Dilewati |
 
 ### API key ProjectDiscovery
 

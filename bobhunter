@@ -198,13 +198,13 @@ def notify(cfg, text, file=None):
 # Tiap pemeriksa mengembalikan status HTTP dari layanan terkait.
 CREDENTIALS = {
     "TELEGRAM_BOT_TOKEN": (
-        "Telegram bot token", "buat lewat @BotFather, untuk kirim hasil scan",
+        "Telegram bot token", "opsional, untuk kirim hasil scan; buat lewat @BotFather",
         lambda c: telegram(c, "getMe")),
     "TELEGRAM_CHAT_ID": (
         "Telegram chat ID", "cek lewat @userinfobot, lalu kirim /start ke bot Anda",
         lambda c: telegram(c, "getChat", chat_id=c["TELEGRAM_CHAT_ID"])),
     "PDCP_API_KEY": (
-        "ProjectDiscovery API key", "untuk unggah temuan ke dashboard & sumber chaos",
+        "ProjectDiscovery API key", "opsional, untuk unggah temuan ke dashboard & sumber chaos",
         lambda c: http("https://api.projectdiscovery.io/v1/user",
                        headers={"X-Api-Key": c["PDCP_API_KEY"]})[0]),
 }
@@ -243,8 +243,8 @@ def load_credentials(force):
         if key == "TELEGRAM_CHAT_ID" and not cfg["TELEGRAM_BOT_TOKEN"]:
             cfg[key] = ""
             continue
-        # Unggah ke dashboard butuh API key, jadi selama masih kosong selalu ditanyakan.
-        ask = interactive and (force or (not cfg[key] and (key not in saved or key == "PDCP_API_KEY")))
+        # Semua opsional: yang pernah dilewati tidak ditanyakan lagi kecuali lewat --setup.
+        ask = interactive and (force or (not cfg[key] and key not in saved))
         while True:
             if ask:
                 print(f"{BOLD}{label}{RESET} {GREY}({hint}){RESET}")
@@ -254,9 +254,8 @@ def load_credentials(force):
                 cfg[key] = (input if key == "TELEGRAM_CHAT_ID" else getpass.getpass)(prompt).strip()
                 saved[key] = cfg[key]
             if not cfg[key]:
-                print(f"{GREY}[-] {label}: dilewati{RESET}")
-                if key == "PDCP_API_KEY":
-                    warn("Tanpa API key, temuan tidak diunggah ke dashboard ProjectDiscovery.")
+                note = "dilewati, hasil hanya disimpan di komputer ini" if key == "PDCP_API_KEY" else "dilewati"
+                print(f"{GREY}[-] {label}: {note} (isi kapan saja: bobhunter --setup){RESET}")
                 break
             status = check(cfg)
             if status == 200:
@@ -578,7 +577,7 @@ def scan(live_file, out, nuclei, cfg, args):
     elif code:
         print(f"{RED}[✗] Nuclei error (exit {code}):{RESET}\n    " + "\n    ".join(tail))
     if not upload:
-        dashboard = "tidak diunggah" + ("" if args.no_cloud else " (API key belum diisi, lihat bobhunter --setup)")
+        dashboard = "tidak diunggah" + ("" if args.no_cloud else " (tanpa API key)")
     elif cloud.get("error"):
         dashboard = "gagal mengunggah" + (" sebagian: " + cloud["url"] if "url" in cloud else "")
         warn(f"Unggah ke dashboard gagal: {cloud['error'][:300]}")
