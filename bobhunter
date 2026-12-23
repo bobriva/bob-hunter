@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""bobhunter - recon subdomain + scan Nuclei otomatis untuk bug bounty.
+
+Alur: cek token -> cek/pasang tools -> enumerasi subdomain -> httpx -> Nuclei -> Telegram.
+Hanya memakai pustaka standar Python, jadi tidak perlu pip install.
+"""
+
+import argparse
+import csv
+import getpass
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+VERSION = "1.0.0"
+RATE_LIMIT = 10          # default request Nuclei per detik
+CONCURRENCY = 5          # default template Nuclei yang jalan bersamaan
+SOURCE_TIMEOUT = 600     # batas waktu tiap sumber subdomain (detik)
+SEVERITY = "critical,high,medium"
+
+DATA = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "bobhunter"
+CONFIG = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "bobhunter/config.json"
+BIN = DATA / "bin"
+
+# nama: (modul Go, wajib?) - yang tidak wajib dilewati jika gagal dipasang
+TOOLS = {
+    "assetfinder": ("github.com/tomnomnom/assetfinder", False),
+    "chaos": ("github.com/projectdiscovery/chaos-client/cmd/chaos", False),
+    "subfinder": ("github.com/projectdiscovery/subfinder/v2/cmd/subfinder", False),
+    "httpx": ("github.com/projectdiscovery/httpx/cmd/httpx", True),
+    "nuclei": ("github.com/projectdiscovery/nuclei/v3/cmd/nuclei", True),
+}
+
+# ───────────────────────────── Tampilan ─────────────────────────────
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and "NO_COLOR" not in os.environ
+
+
+def sgr(code):
+    return f"\033[{code}m" if COLOR else ""
+
+
+GREEN, RED, YELLOW, CYAN, GREY, BOLD, RESET = map(sgr, ("92", "91", "93", "96", "90", "1", "0"))
+SEV_COLOR = {"critical": sgr("1;95"), "high": RED, "medium": YELLOW}
+
+LOGO = r"""
+ ██████╗  ██████╗ ██████╗ ██╗  ██╗██╗   ██╗███╗   ██╗████████╗███████╗██████╗
+ ██╔══██╗██╔═══██╗██╔══██╗██║  ██║██║   ██║████╗  ██║╚══██╔══╝██╔════╝██╔══██╗
+ ██████╔╝██║   ██║██████╔╝███████║██║   ██║██╔██╗ ██║   ██║   █████╗  ██████╔╝
+ ██╔══██╗██║   ██║██╔══██╗██╔══██║██║   ██║██║╚██╗██║   ██║   ██╔══╝  ██╔══██╗
+ ██████╔╝╚██████╔╝██████╔╝██║  ██║╚██████╔╝██║ ╚████║   ██║   ███████╗██║  ██║
+ ╚═════╝  ╚═════╝ ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═══╝   ╚═╝   ╚══════╝╚═╝  ╚═╝
+""".strip("\n").splitlines()
+
+
+def banner():
+    logo = LOGO if shutil.get_terminal_size().columns >= 80 else [" B O B H U N T E R"]
+    width = max(map(len, logo))
+    if not COLOR:
+        print("\n" + "\n".join(logo))
+    else:
+        # Logo muncul dari kiri ke kanan dengan gradasi hijau -> biru.
+        print("\n" * len(logo) + "\033[?25l", end="")
+        for end in range(4, width + 4, 4):
+            print(f"\033[{len(logo)}A", end="")
+            for line in logo:
+                print("".join(
+                    f"\033[38;2;{int(90 * x / width)};{255 - int(110 * x / width)};"
+                    f"{120 + int(135 * x / width)}m{line[x:x + 4]}"
+                    for x in range(0, min(end, len(line)), 4)) + "\033[0m")
+            sys.stdout.flush()
+            time.sleep(0.03)
+        print("\033[?25h", end="")
+    print(f"{GREY}  Subdomain → HTTP probe → Nuclei → Telegram   v{VERSION}{RESET}\n")
+
+
+def ok(msg):
+    print(f"{GREEN}[✓]{RESET} {msg}")
+
+
+def warn(msg):
+    print(f"{YELLOW}[!]{RESET} {msg}")
+
+
+def die(msg):
+    print(f"{RED}[✗] {msg}{RESET}", file=sys.stderr)
+    sys.exit(1)
+
+
+def title(msg):
+    print(f"\n{BOLD}{CYAN}━━ {msg} {'━' * max(3, 50 - len(msg))}{RESET}")
+
+
+def printable(text):
+    """Buang karakter kontrol dari data target agar tidak mengacaukan terminal."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(text))
+
+
+class Spinner:
+    """Animasi satu baris; `text` boleh diganti saat berjalan."""
+
+    def __init__(self, text):
+        self.text, self.start = text, time.time()
+        self.lock, self.stop = threading.Lock(), threading.Event()
+        self.thread = threading.Thread(target=self._spin, daemon=True)
+
+    def _spin(self):
+        i = 0
+        while not self.stop.is_set():
+            mins, secs = divmod(int(time.time() - self.start), 60)
+            line = f"{self.text}  {mins:02d}:{secs:02d}"[:shutil.get_terminal_size().columns - 3]
+            with self.lock:
+                print(f"\r\033[K{CYAN}{'⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[i % 10]}{RESET} {line}", end="", flush=True)
+            i += 1
+            self.stop.wait(0.1)
+
+    def log(self, func, msg):
+        with self.lock:
+            if TTY:
+                print("\r\033[K", end="")
+            func(msg)
+
+    def __enter__(self):
+        if TTY:
+            self.thread.start()
+        else:
+            print(f"... {self.text}", flush=True)
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        if TTY:
+            self.thread.join()
+            print("\r\033[K", end="", flush=True)
+
+
+# ─────────────────────────── HTTP & Telegram ───────────────────────────
+
+def http(url, data=None, headers=None, timeout=30):
+    """Kembalikan (status, body). Status 0 berarti jaringan gagal."""
+    req = urllib.request.Request(url, data, {"User-Agent": "Mozilla/5.0", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return res.status, res.read()
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+    except (OSError, ValueError, urllib.error.URLError):
+        return 0, b""
+    except Exception:  # http.client: koneksi terputus di tengah jalan, dll.
+        return 0, b""
+
+
+def telegram(cfg, method, file=None, **fields):
+    boundary = uuid.uuid4().hex
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+             for k, v in fields.items()]
+    if file:
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="document"; '
+                     f'filename="{file.name}"\r\nContent-Type: text/csv\r\n\r\n'.encode()
+                     + file.read_bytes() + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    token = urllib.parse.quote(cfg["TELEGRAM_BOT_TOKEN"], safe=":")
+    return http(f"https://api.telegram.org/bot{token}/{method}", b"".join(parts),
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"}, 120 if file else 30)[0]
+
+
+def notify(cfg, text, file=None):
+    if not (cfg["TELEGRAM_BOT_TOKEN"] and cfg["TELEGRAM_CHAT_ID"]):
+        return
+    chat = cfg["TELEGRAM_CHAT_ID"]
+    if file and telegram(cfg, "sendDocument", file, chat_id=chat, caption=text[:1000]) == 200:
+        return
+    if telegram(cfg, "sendMessage", chat_id=chat, text=text[:4000]) != 200:
+        warn("Pesan Telegram gagal terkirim.")
+    elif file:
+        warn("File gagal dikirim ke Telegram, hanya ringkasan yang terkirim.")
+
+
+# ─────────────────────────── Token / API key ───────────────────────────
+
+# Tiap pemeriksa mengembalikan status HTTP dari layanan terkait.
+CREDENTIALS = {
+    "TELEGRAM_BOT_TOKEN": (
+        "Telegram bot token", "buat lewat @BotFather, untuk kirim hasil scan",
+        lambda c: telegram(c, "getMe")),
+    "TELEGRAM_CHAT_ID": (
+        "Telegram chat ID", "cek lewat @userinfobot, lalu kirim /start ke bot Anda",
+        lambda c: telegram(c, "getChat", chat_id=c["TELEGRAM_CHAT_ID"])),
+    "PDCP_API_KEY": (
+        "ProjectDiscovery API key", "dari cloud.projectdiscovery.io, untuk chaos & dashboard Nuclei",
+        lambda c: http("https://api.projectdiscovery.io/v1/user",
+                       headers={"X-Api-Key": c["PDCP_API_KEY"]})[0]),
+}
+
+
+def save_config(cfg):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump(cfg, f, indent=2)
+    tmp.replace(CONFIG)
+
+
+def load_credentials(force):
+    """Pakai environment variable / config; tanyakan hanya yang belum ada atau ditolak."""
+    try:
+        saved = json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    env = {k: os.getenv(k, "") for k in CREDENTIALS}
+    env["PDCP_API_KEY"] = env["PDCP_API_KEY"] or os.getenv("CHAOS_KEY", "")
+    cfg = {k: env[k] or saved.get(k, "") for k in CREDENTIALS}
+    interactive = sys.stdin.isatty()
+
+    title("Token & API key")
+    for key, (label, hint, check) in CREDENTIALS.items():
+        if key == "TELEGRAM_CHAT_ID" and not cfg["TELEGRAM_BOT_TOKEN"]:
+            cfg[key] = ""
+            continue
+        ask = interactive and (force or (not cfg[key] and key not in saved))
+        while True:
+            if ask:
+                print(f"{BOLD}{label}{RESET} {GREY}({hint}){RESET}")
+                prompt = "  Isi, atau Enter untuk lewati: "
+                cfg[key] = (input if key == "TELEGRAM_CHAT_ID" else getpass.getpass)(prompt).strip()
+                saved[key] = cfg[key]
+            if not cfg[key]:
+                print(f"{GREY}[-] {label}: dilewati{RESET}")
+                break
+            status = check(cfg)
+            if status == 200:
+                ok(f"{label}: valid")
+                break
+            if status not in (400, 401, 403, 404):
+                warn(f"{label}: tidak bisa diperiksa (jaringan/layanan), tetap dipakai")
+                break
+            warn(f"{label}: ditolak, periksa lagi nilainya")
+            if not interactive:
+                cfg[key] = ""
+                break
+            ask = True
+        if key == "TELEGRAM_BOT_TOKEN" and not cfg[key] and ask:
+            saved.pop("TELEGRAM_CHAT_ID", None)
+    if interactive:
+        save_config(saved)
+    return cfg
+
+
+# ─────────────────────────── Pemasangan tools ───────────────────────────
+
+def find_tool(name):
+    for path in (BIN / name, shutil.which(name), Path.home() / "go/bin" / name):
+        if not path or not os.access(path, os.X_OK):
+            continue
+        # Paket Python "httpx" punya perintah bernama sama; pastikan ini yang benar.
+        if name == "httpx":
+            try:
+                res = subprocess.run([path, "-version"], stdin=subprocess.DEVNULL, timeout=20,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if b"projectdiscovery" not in res.stdout:
+                continue
+        return str(path)
+    return None
+
+
+def find_go():
+    """Go >= 1.21 bisa mengunduh toolchain yang lebih baru sendiri bila diperlukan."""
+    for path in (shutil.which("go"), "/usr/local/go/bin/go", DATA / "go/bin/go"):
+        if path and os.access(path, os.X_OK):
+            try:
+                out = subprocess.run([path, "version"], stdout=subprocess.PIPE, text=True).stdout
+            except OSError:
+                continue
+            match = re.search(r"go(\d+)\.(\d+)", out)
+            if match and tuple(map(int, match.groups())) >= (1, 21):
+                return str(path)
+    return None
+
+
+def install_go():
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64",
+            "armv7l": "armv6l", "armv6l": "armv6l", "i686": "386"}.get(platform.machine().lower())
+    system = platform.system().lower()
+    _, body = http("https://go.dev/dl/?mode=json")
+    try:
+        info = next(f for f in json.loads(body)[0]["files"]
+                    if (f["os"], f["arch"], f["kind"]) == (system, arch, "archive"))
+    except (ValueError, LookupError, StopIteration):
+        die("Go tidak bisa diunduh otomatis. Pasang manual dari https://go.dev/dl lalu ulangi.")
+    _, body = http(f"https://go.dev/dl/{info['filename']}", timeout=300)
+    if hashlib.sha256(body).hexdigest() != info["sha256"]:
+        die("Unduhan Go rusak atau terputus. Jalankan ulang bobhunter.")
+    archive = DATA / info["filename"]
+    archive.write_bytes(body)
+    shutil.rmtree(DATA / "go", ignore_errors=True)
+    with tarfile.open(archive) as tar:
+        tar.extractall(DATA, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+    archive.unlink()
+    return str(DATA / "go/bin/go")
+
+
+def ensure_tools():
+    title("Cek kebutuhan")
+    paths = {name: find_tool(name) for name in TOOLS}
+    missing = [name for name, path in paths.items() if not path]
+    for name, path in paths.items():
+        if path:
+            ok(f"{name:<12}{GREY}{path}{RESET}")
+    if not missing:
+        return paths
+
+    warn(f"Belum ada: {', '.join(missing)}. Dipasang otomatis (hanya sekali, beberapa menit).")
+    BIN.mkdir(parents=True, exist_ok=True)
+    go = find_go()
+    if not go:
+        with Spinner("Mengunduh Go"):
+            go = install_go()
+        ok("Go terpasang")
+
+    build = DATA / "build"
+    env = {**os.environ, "GOBIN": str(BIN), "GOPATH": str(build), "GOCACHE": str(build / "cache"),
+           "GOTOOLCHAIN": "auto", "GOFLAGS": "-modcacherw", "CGO_ENABLED": "0"}
+    for var in ("GOOS", "GOARCH", "GOROOT"):
+        env.pop(var, None)
+    for name in missing:
+        module, required = TOOLS[name]
+        with Spinner(f"Memasang {name}"):
+            res = subprocess.run([go, "install", f"{module}@latest"], env=env, cwd=DATA, text=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT)
+        if res.returncode == 0:
+            paths[name] = str(BIN / name)
+            ok(f"{name} terpasang")
+            continue
+        detail = "\n".join(res.stdout.strip().splitlines()[-5:])
+        if required:
+            die(f"Gagal memasang {name}:\n{detail}")
+        warn(f"Gagal memasang {name}, sumber ini dilewati:\n{detail}")
+    shutil.rmtree(build, ignore_errors=True)  # cache kompilasi, bisa beberapa GB
+    return paths
+
+
+def link_command():
+    """Daftarkan perintah `bobhunter` supaya bisa dipanggil dari folder mana pun."""
+    me = Path(__file__).resolve()
+    found = shutil.which("bobhunter")
+    if found and Path(found).resolve() == me:
+        return
+    on_path = os.getenv("PATH", "").split(os.pathsep)
+    local = Path.home() / ".local/bin"
+    folder = next((d for d in (local, Path("/usr/local/bin"))
+                   if str(d) in on_path and (os.access(d, os.W_OK) or d == local)), local)
+    link = folder / "bobhunter"
+    if link.exists() and not link.is_symlink():
+        warn(f"{link} sudah ada dan bukan milik repo ini, tidak ditimpa.")
+        return
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(me)
+        ok(f"Perintah {BOLD}bobhunter{RESET} terdaftar di {link}")
+        if str(folder) not in on_path:
+            shell = os.path.basename(os.getenv("SHELL", "bash"))
+            rc = Path.home() / {"zsh": ".zshrc", "bash": ".bashrc"}.get(shell, ".profile")
+            line = 'export PATH="$HOME/.local/bin:$PATH"'
+            if not rc.exists() or line not in rc.read_text(errors="ignore"):
+                with rc.open("a") as f:
+                    f.write(f"\n# bobhunter\n{line}\n")
+            warn(f"PATH ditambahkan di {rc}. Buka terminal baru agar perintahnya dikenali.")
+    except OSError as e:
+        warn(f"Perintah bobhunter gagal didaftarkan: {e}")
+
+
+# ─────────────────────────── Enumerasi subdomain ───────────────────────────
+
+HOSTNAME = re.compile(r"(?=.{4,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9-]{2,63}")
+
+
+def parse_domains(text):
+    """Terima 'a.com, https://b.com/x' dan kembalikan daftar domain unik yang valid."""
+    domains = []
+    for item in re.split(r"[,\s]+", text.lower()):
+        item = re.sub(r"^[a-z]+://", "", item).split("/")[0].split(":")[0]
+        item = item[2:] if item.startswith("*.") else item
+        item = item.strip(".")
+        if not item:
+            continue
+        if not HOSTNAME.fullmatch(item):
+            die(f"Domain tidak valid: {printable(item)}")
+        if item not in domains:
+            domains.append(item)
+    return domains
+
+
+def run_source(cmd, env):
+    """Kembalikan (baris output, pesan error). Hasil parsial tetap dipakai."""
+    try:
+        res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, timeout=SOURCE_TIMEOUT)
+        out, error = res.stdout, None
+        if res.returncode:
+            lines = res.stderr.decode(errors="ignore").strip().splitlines()
+            error = printable(lines[-1])[:150] if lines else f"exit code {res.returncode}"
+    except subprocess.TimeoutExpired as e:
+        out, error = e.stdout or b"", "waktu habis"
+    except OSError as e:
+        out, error = b"", str(e)
+    return out.decode(errors="ignore").splitlines(), error
+
+
+def crtsh(domain):
+    # crt.sh sering timeout atau membalas HTML, jadi dicoba beberapa kali.
+    for attempt in range(3):
+        if attempt:
+            time.sleep(3)
+        status, body = http(f"https://crt.sh/?q=%25.{domain}&output=json")
+        if status == 200:
+            try:
+                return [n for e in json.loads(body) for n in e.get("name_value", "").splitlines()], None
+            except (ValueError, AttributeError, TypeError):
+                pass
+    return [], "tidak merespons dengan benar"
+
+
+def enumerate_domain(domain, paths, cfg):
+    env = {**os.environ, "PDCP_API_KEY": cfg["PDCP_API_KEY"]}
+    commands = {
+        "assetfinder": ["--subs-only", domain],
+        "subfinder": ["-d", domain, "-silent"],
+        "chaos": ["-d", domain, "-silent"],
+    }
+    if not cfg["PDCP_API_KEY"]:
+        del commands["chaos"]
+    subs = {domain}
+    title(domain)
+    with Spinner("Mencari subdomain") as spin, ThreadPoolExecutor(4) as pool:
+        jobs = {pool.submit(run_source, [paths[name], *args], env): name
+                for name, args in commands.items() if paths[name]}
+        jobs[pool.submit(crtsh, domain)] = "crt.sh"
+        for job in as_completed(jobs):
+            lines, error = job.result()
+            names = {re.sub(r"^\*\.", "", line.strip().lower()).rstrip(".") for line in lines}
+            names = {n for n in names
+                     if (n == domain or n.endswith("." + domain)) and HOSTNAME.fullmatch(n)}
+            subs |= names
+            note = f" ({error})" if error else ""
+            spin.log(warn if error else ok, f"{jobs[job]:<12}{len(names)} subdomain{note}")
+    print(f"    {BOLD}{len(subs)}{RESET} host unik untuk {domain}")
+    return subs
+
+
+# ─────────────────────────── httpx & Nuclei ───────────────────────────
+
+def probe(hosts_file, live_file, httpx):
+    title("httpx")
+    with Spinner("Mengecek host yang hidup"):
+        res = subprocess.run([httpx, "-l", str(hosts_file), "-silent", "-o", str(live_file)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE, text=True, errors="ignore")
+    if res.returncode:
+        die(f"httpx error:\n{res.stderr.strip()[-800:]}")
+    return len(live_file.read_text().split()) if live_file.exists() else 0
+
+
+def scan(live_file, out, nuclei, cfg, args):
+    """Jalankan Nuclei. Temuan ditulis ke CSV satu per satu agar aman bila dihentikan."""
+    title("Nuclei")
+    upload = bool(cfg["PDCP_API_KEY"]) and not args.no_cloud
+    print(f"    Rate limit {BOLD}{args.rate_limit} req/s{RESET}, concurrency {BOLD}"
+          f"{args.concurrency}{RESET}, severity {SEVERITY}, dashboard {'ya' if upload else 'tidak'}")
+    cmd = [nuclei, "-l", str(live_file), "-s", SEVERITY, "-rate-limit", str(args.rate_limit),
+           "-c", str(args.concurrency), "-jsonl", "-stats", "-stats-json", "-stats-interval", "2"]
+    if upload:
+        cmd.append("-dashboard")
+    env = {**os.environ, "PDCP_API_KEY": cfg["PDCP_API_KEY"]}
+    counts, tail, stopped = Counter(), deque(maxlen=5), False
+    csv_file = out / "nuclei.csv"
+
+    proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    with Spinner("Menyiapkan template") as spin, csv_file.open("w", newline="", encoding="utf-8") as f, \
+            (out / "nuclei.log").open("w", encoding="utf-8") as log:
+
+        def progress():
+            for line in proc.stderr:
+                try:
+                    s = json.loads(line)
+                    spin.text = (f"{s['percent']}% | {s['requests']}/{s['total']} request | "
+                                 f"{s['rps']} req/s | {sum(counts.values())} temuan")
+                except (ValueError, KeyError, TypeError):
+                    log.write(line)
+                    if line.strip():
+                        tail.append(printable(re.sub(r"\033\[[\d;]*m", "", line)).strip())
+
+        reader = threading.Thread(target=progress, daemon=True)
+        reader.start()
+        writer = csv.writer(f)
+        writer.writerow(["severity", "template", "name", "type", "matched_at", "extracted", "timestamp"])
+        try:
+            for line in proc.stdout:
+                try:
+                    hit = json.loads(line)
+                    info = hit["info"]
+                    row = [info["severity"], hit["template-id"], info["name"], hit.get("type", ""),
+                           hit.get("matched-at") or hit.get("host", ""),
+                           "; ".join(map(str, hit.get("extracted-results") or [])),
+                           hit.get("timestamp", "")]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                row = [printable(v) for v in row]
+                counts[row[0]] += 1
+                # Awalan ' mencegah isi dari target dibaca sebagai rumus oleh Excel.
+                writer.writerow(["'" + v if v[:1] in ("=", "+", "-", "@") else v for v in row])
+                f.flush()
+                spin.log(print, f"{SEV_COLOR.get(row[0], '')}[{row[0]}]{RESET} {row[2]} {GREY}→{RESET} {row[4]}")
+            code = proc.wait()
+        except KeyboardInterrupt:
+            stopped, code = True, 0
+            proc.terminate()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        reader.join(5)
+    if stopped:
+        warn("Dihentikan. Temuan sejauh ini tetap disimpan.")
+    elif code:
+        print(f"{RED}[✗] Nuclei error (exit {code}):{RESET}\n    " + "\n    ".join(tail))
+    return csv_file, counts, "dihentikan" if stopped else "gagal" if code else "selesai"
+
+
+# ─────────────────────────── Program utama ───────────────────────────
+
+def positive(text):
+    # Terima juga bentuk "--rate limit=20".
+    value = re.sub(r"^limit=", "", text)
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"harus angka 1 atau lebih, bukan '{value}'")
+    return int(value)
+
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        prog="bobhunter", description="Recon subdomain + scan Nuclei otomatis untuk bug bounty.",
+        epilog="contoh: bobhunter -d contoh.com,contoh.id --rate-limit=20")
+    p.add_argument("-d", "--domain", help="domain target, pisahkan dengan koma (kosong = ditanya)")
+    p.add_argument("-rl", "--rate-limit", "--rate", type=positive, default=RATE_LIMIT, metavar="N",
+                   help=f"request Nuclei per detik (default {RATE_LIMIT})")
+    p.add_argument("-c", "--concurrency", type=positive, default=CONCURRENCY, metavar="N",
+                   help=f"template Nuclei bersamaan (default {CONCURRENCY})")
+    p.add_argument("-o", "--output", type=Path, default=Path("bobhunter-results"), metavar="DIR",
+                   help="folder hasil (default ./bobhunter-results)")
+    p.add_argument("--no-cloud", action="store_true",
+                   help="jangan unggah temuan ke dashboard ProjectDiscovery")
+    p.add_argument("--setup", action="store_true", help="isi ulang token & API key")
+    p.add_argument("--version", action="version", version=f"bobhunter {VERSION}")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    domains = parse_domains(args.domain) if args.domain else []
+    banner()
+    link_command()
+    cfg = load_credentials(args.setup)
+    paths = ensure_tools()
+
+    if not domains:
+        title("Target")
+        domains = parse_domains(input(f"{CYAN}Masukkan domain (pisahkan dengan koma):{RESET} "))
+    if not domains:
+        die("Domain tidak boleh kosong.")
+    names = ", ".join(domains)
+
+    out = args.output / f"{time.strftime('%Y%m%d-%H%M%S')}_{domains[0]}"
+    out.mkdir(parents=True, exist_ok=True)
+    notify(cfg, f"🚀 Pemindaian {names} dimulai...")
+
+    everything = set()
+    for domain in domains:
+        subs = enumerate_domain(domain, paths, cfg)
+        (out / f"{domain}.txt").write_text("\n".join(sorted(subs)) + "\n")
+        everything |= subs
+    hosts_file, live_file = out / "all_domains.txt", out / "httpx.txt"
+    hosts_file.write_text("\n".join(sorted(everything)) + "\n")
+
+    live = probe(hosts_file, live_file, paths["httpx"])
+    if not live:
+        warn("Tidak ada host yang hidup.")
+        notify(cfg, f"⚠️ Tidak ada host hidup untuk {names}.")
+        return 0
+    ok(f"{live} URL hidup dari {len(everything)} host")
+
+    start = time.time()
+    csv_file, counts, status = scan(live_file, out, paths["nuclei"], cfg, args)
+    mins, secs = divmod(int(time.time() - start), 60)
+    total = sum(counts.values())
+    detail = ", ".join(f"{counts[s]} {s}" for s in SEVERITY.split(",") if counts[s]) or "tidak ada temuan"
+
+    title("Ringkasan")
+    print(f"    Status   : {status} ({mins}m {secs}s)\n    Host     : {len(everything)} ditemukan, "
+          f"{live} URL hidup\n    Temuan   : {BOLD}{detail}{RESET}\n    Hasil    : {out.resolve()}\n")
+    notify(cfg, f"📜 Scan {names} {status}.\n{live} URL hidup, temuan: {detail}.",
+           csv_file if total else None)
+    return {"selesai": 0, "gagal": 1, "dihentikan": 130}[status]
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        print(f"\n{RED}[✗] Dibatalkan.{RESET}\033[?25h" if TTY else "\nDibatalkan.", flush=True)
+        os._exit(130)  # jangan menunggu thread yang masih berjalan
