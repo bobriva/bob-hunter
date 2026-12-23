@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -203,10 +204,16 @@ CREDENTIALS = {
         "Telegram chat ID", "cek lewat @userinfobot, lalu kirim /start ke bot Anda",
         lambda c: telegram(c, "getChat", chat_id=c["TELEGRAM_CHAT_ID"])),
     "PDCP_API_KEY": (
-        "ProjectDiscovery API key", "dari cloud.projectdiscovery.io, untuk chaos & dashboard Nuclei",
+        "ProjectDiscovery API key", "untuk unggah temuan ke dashboard & sumber chaos",
         lambda c: http("https://api.projectdiscovery.io/v1/user",
                        headers={"X-Api-Key": c["PDCP_API_KEY"]})[0]),
 }
+
+
+PDCP_GUIDE = f"""  Cara mendapatkannya (gratis):
+    1. Daftar atau login di {CYAN}https://cloud.projectdiscovery.io/{RESET}
+    2. Klik foto profil Anda, lalu buka menu {BOLD}API Key{RESET}
+    3. Salin API key, lalu tempel di bawah (ketikan tidak terlihat)"""
 
 
 def save_config(cfg):
@@ -236,15 +243,20 @@ def load_credentials(force):
         if key == "TELEGRAM_CHAT_ID" and not cfg["TELEGRAM_BOT_TOKEN"]:
             cfg[key] = ""
             continue
-        ask = interactive and (force or (not cfg[key] and key not in saved))
+        # Unggah ke dashboard butuh API key, jadi selama masih kosong selalu ditanyakan.
+        ask = interactive and (force or (not cfg[key] and (key not in saved or key == "PDCP_API_KEY")))
         while True:
             if ask:
                 print(f"{BOLD}{label}{RESET} {GREY}({hint}){RESET}")
+                if key == "PDCP_API_KEY":
+                    print(PDCP_GUIDE)
                 prompt = "  Isi, atau Enter untuk lewati: "
                 cfg[key] = (input if key == "TELEGRAM_CHAT_ID" else getpass.getpass)(prompt).strip()
                 saved[key] = cfg[key]
             if not cfg[key]:
                 print(f"{GREY}[-] {label}: dilewati{RESET}")
+                if key == "PDCP_API_KEY":
+                    warn("Tanpa API key, temuan tidak diunggah ke dashboard ProjectDiscovery.")
                 break
             status = check(cfg)
             if status == 200:
@@ -493,12 +505,13 @@ def scan(live_file, out, nuclei, cfg, args):
     cmd = [nuclei, "-l", str(live_file), "-s", SEVERITY, "-rate-limit", str(args.rate_limit),
            "-c", str(args.concurrency), "-jsonl", "-stats", "-stats-json", "-stats-interval", "2"]
     if upload:
-        cmd.append("-dashboard")
+        cmd += ["-dashboard", "-scan-name", f"bobhunter {out.name}"]
     env = {**os.environ, "PDCP_API_KEY": cfg["PDCP_API_KEY"]}
-    counts, tail, stopped = Counter(), deque(maxlen=5), False
+    counts, tail, stopped, cloud = Counter(), deque(maxlen=5), False, {}
     csv_file = out / "nuclei.csv"
 
-    proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    # Sesi sendiri: Ctrl+C diteruskan sekali oleh bobhunter agar Nuclei sempat mengunggah temuan.
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     with Spinner("Menyiapkan template") as spin, csv_file.open("w", newline="", encoding="utf-8") as f, \
             (out / "nuclei.log").open("w", encoding="utf-8") as log:
@@ -511,14 +524,22 @@ def scan(live_file, out, nuclei, cfg, args):
                                  f"{s['rps']} req/s | {sum(counts.values())} temuan")
                 except (ValueError, KeyError, TypeError):
                     log.write(line)
-                    if line.strip():
-                        tail.append(printable(re.sub(r"\033\[[\d;]*m", "", line)).strip())
+                    text = printable(re.sub(r"\033\[[\d;]*m", "", line)).strip()
+                    if not text:
+                        continue
+                    tail.append(text)
+                    link = re.search(r"view scan results at (https?://\S+)", text)
+                    if link:
+                        cloud["url"] = link[1]
+                    elif re.search(r"Failed to upload|Auto-Save Failed|configure API key", text):
+                        cloud["error"] = text
 
         reader = threading.Thread(target=progress, daemon=True)
         reader.start()
         writer = csv.writer(f)
         writer.writerow(["severity", "template", "name", "type", "matched_at", "extracted", "timestamp"])
-        try:
+
+        def consume():
             for line in proc.stdout:
                 try:
                     hit = json.loads(line)
@@ -535,20 +556,36 @@ def scan(live_file, out, nuclei, cfg, args):
                 writer.writerow(["'" + v if v[:1] in ("=", "+", "-", "@") else v for v in row])
                 f.flush()
                 spin.log(print, f"{SEV_COLOR.get(row[0], '')}[{row[0]}]{RESET} {row[2]} {GREY}→{RESET} {row[4]}")
-            code = proc.wait()
+            return proc.wait()
+
+        try:
+            code = consume()
         except KeyboardInterrupt:
             stopped, code = True, 0
-            proc.terminate()
+            spin.text = "Menghentikan Nuclei (Ctrl+C lagi untuk paksa)"
+            timer = threading.Timer(60, proc.kill)
+            timer.start()
             try:
-                proc.wait(10)
-            except subprocess.TimeoutExpired:
+                proc.send_signal(signal.SIGINT)
+                consume()
+            except KeyboardInterrupt:
                 proc.kill()
+                proc.wait()
+            timer.cancel()
         reader.join(5)
     if stopped:
         warn("Dihentikan. Temuan sejauh ini tetap disimpan.")
     elif code:
         print(f"{RED}[✗] Nuclei error (exit {code}):{RESET}\n    " + "\n    ".join(tail))
-    return csv_file, counts, "dihentikan" if stopped else "gagal" if code else "selesai"
+    if not upload:
+        dashboard = "tidak diunggah" + ("" if args.no_cloud else " (API key belum diisi, lihat bobhunter --setup)")
+    elif cloud.get("error"):
+        dashboard = "gagal mengunggah" + (" sebagian: " + cloud["url"] if "url" in cloud else "")
+        warn(f"Unggah ke dashboard gagal: {cloud['error'][:300]}")
+    else:
+        dashboard = cloud.get("url") or ("tidak ada temuan untuk diunggah" if not counts else
+                                         "belum terkonfirmasi, cek https://cloud.projectdiscovery.io/")
+    return csv_file, counts, dashboard, "dihentikan" if stopped else "gagal" if code else "selesai"
 
 
 # ─────────────────────────── Program utama ───────────────────────────
@@ -626,15 +663,15 @@ def main():
     ok(f"{live} URL hidup dari {len(everything)} host")
 
     start = time.time()
-    csv_file, counts, status = scan(live_file, out, paths["nuclei"], cfg, args)
+    csv_file, counts, dashboard, status = scan(live_file, out, paths["nuclei"], cfg, args)
     mins, secs = divmod(int(time.time() - start), 60)
     total = sum(counts.values())
     detail = ", ".join(f"{counts[s]} {s}" for s in SEVERITY.split(",") if counts[s]) or "tidak ada temuan"
 
     title("Ringkasan")
     print(f"    Status   : {status} ({mins}m {secs}s)\n    Host     : {len(everything)} ditemukan, "
-          f"{live} URL hidup\n    Temuan   : {BOLD}{detail}{RESET}\n    Hasil    : {out.resolve()}\n")
-    notify(cfg, f"📜 Scan {names} {status}.\n{live} URL hidup, temuan: {detail}.",
+          f"{live} URL hidup\n    Temuan   : {BOLD}{detail}{RESET}\n    Dashboard: {dashboard}\n    Hasil    : {out.resolve()}\n")
+    notify(cfg, f"📜 Scan {names} {status}.\n{live} URL hidup, temuan: {detail}.\nDashboard: {dashboard}",
            csv_file if total else None)
     return {"selesai": 0, "gagal": 1, "dihentikan": 130}[status]
 

@@ -72,13 +72,34 @@ Bentuk `--rate limit=20` juga diterima.
 
 ## Token dan API key
 
-Semuanya opsional, tekan Enter untuk melewati.
+Diminta saat pertama dijalankan. Enter untuk melewati, tetapi tanpa API key ProjectDiscovery
+temuan tidak diunggah ke dashboard, jadi bobhunter akan menanyakannya lagi di scan berikutnya.
+
+### API key ProjectDiscovery
+
+Dipakai untuk mengunggah temuan Nuclei ke dashboard dan untuk sumber subdomain chaos.
+
+1. Daftar atau login di <https://cloud.projectdiscovery.io/>.
+2. Klik foto profil Anda, lalu buka menu **API Key**.
+3. Salin API key.
+4. Jalankan `bobhunter` dan tempel saat diminta. Untuk menggantinya, pakai `bobhunter --setup`.
+
+Setelah scan selesai, tautan dashboard muncul di ringkasan dan di pesan Telegram. Kalau tidak
+ada temuan, tidak ada yang diunggah. Pakai `--no-cloud` untuk scan yang tidak ingin diunggah.
+
+### Telegram
+
+1. Chat **@BotFather**, kirim `/newbot`, ikuti langkahnya, lalu salin token.
+2. Buka bot baru Anda dan kirim `/start`.
+3. Chat **@userinfobot** untuk melihat chat ID Anda.
+
+### Penyimpanan
 
 | Nama | Untuk | Didapat dari |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | Kirim hasil ke Telegram | @BotFather |
 | `TELEGRAM_CHAT_ID` | Tujuan pesan | @userinfobot |
-| `PDCP_API_KEY` | chaos dan dashboard Nuclei | cloud.projectdiscovery.io |
+| `PDCP_API_KEY` | Unggah ke dashboard dan chaos | cloud.projectdiscovery.io |
 
 Disimpan di `~/.config/bobhunter/config.json` yang hanya bisa dibaca akun Anda, di luar repo.
 Environment variable dengan nama yang sama lebih diutamakan.
