@@ -31,20 +31,42 @@ Berikutnya langkah yang sudah beres dilewati. Pemasangan pertama memakan beberap
 butuh sekitar 5 GB ruang kosong sementara. Jangan hapus folder hasil clone, karena perintah
 `bobhunter` menunjuk ke sana.
 
-## Pakai
+## Panduan pakai
+
+Lihat semua perintah kapan saja:
 
 ```bash
-bobhunter -d contoh.com,contoh.id --rate-limit=20
+bobhunter -h
 ```
 
-| Opsi | Fungsi | Default |
-|---|---|---|
-| `-d`, `--domain` | Domain target, pisahkan dengan koma | ditanya |
-| `-rl`, `--rate-limit` | Request Nuclei per detik (`--rate limit=20` juga bisa) | 10 |
-| `-c`, `--concurrency` | Template Nuclei yang jalan bersamaan | 5 |
-| `-o`, `--output` | Folder hasil | `./bobhunter-results` |
-| `--no-cloud` | Jangan unggah temuan ke dashboard ProjectDiscovery | mengunggah jika ada API key |
-| `--setup` | Isi ulang token dan API key | |
+```text
+usage: bobhunter [opsi]
+
+Recon subdomain + scan Nuclei otomatis untuk bug bounty.
+
+opsi:
+  -h, --help                   tampilkan bantuan ini
+  -d, --domain DOMAIN          domain target, pisahkan dengan koma (kosong =
+                               ditanya)
+  -rl, --rate-limit, --rate N  request Nuclei per detik (default 10)
+  -c, --concurrency N          template Nuclei bersamaan (default 5)
+  -o, --output DIR             folder hasil (default ./bobhunter-results)
+  --no-cloud                   jangan unggah temuan ke dashboard
+                               ProjectDiscovery
+  --setup                      isi ulang token & API key
+  --version                    tampilkan versi
+
+contoh:
+  bobhunter                               mulai, domain akan ditanya
+  bobhunter -d contoh.com                 scan satu domain
+  bobhunter -d contoh.com,contoh.id       scan beberapa domain
+  bobhunter -d contoh.com --rate-limit=20 ubah rate limit Nuclei
+  bobhunter --setup                       ganti token & API key
+
+Scan hanya target yang masuk scope program atau yang Anda punya izinnya.
+```
+
+Bentuk `--rate limit=20` juga diterima.
 
 `Ctrl+C` saat Nuclei berjalan menghentikan scan, dan temuan yang sudah ada tetap disimpan.
 
@@ -72,6 +94,22 @@ Setiap scan punya folder sendiri, `bobhunter-results/<waktu>_<domain>/`:
 | `httpx.txt` | URL yang hidup |
 | `nuclei.csv` | Temuan critical, high, dan medium |
 | `nuclei.log` | Log Nuclei |
+
+## Perbarui dan masalah umum
+
+Perbarui bobhunter dari folder hasil clone:
+
+```bash
+git pull
+```
+
+| Masalah | Solusi |
+|---|---|
+| `bobhunter: command not found` | Buka terminal baru, atau jalankan lagi `./bobhunter/bobhunter` |
+| Token salah atau ingin diganti | `bobhunter --setup` |
+| Pemasangan tools gagal | Cek internet dan ruang disk, lalu jalankan ulang; yang sudah terpasang dilewati |
+| Nuclei error | Lihat `nuclei.log` di folder hasil |
+| Ingin memasang ulang semua tools | Hapus `~/.local/share/bobhunter`, lalu jalankan `bobhunter` |
 
 ## Peringatan
 

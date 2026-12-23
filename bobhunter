@@ -563,8 +563,19 @@ def positive(text):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        prog="bobhunter", description="Recon subdomain + scan Nuclei otomatis untuk bug bounty.",
-        epilog="contoh: bobhunter -d contoh.com,contoh.id --rate-limit=20")
+        prog="bobhunter", usage="bobhunter [opsi]", add_help=False,
+        formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(prog, max_help_position=32),
+        description="Recon subdomain + scan Nuclei otomatis untuk bug bounty.",
+        epilog="""contoh:
+  bobhunter                               mulai, domain akan ditanya
+  bobhunter -d contoh.com                 scan satu domain
+  bobhunter -d contoh.com,contoh.id       scan beberapa domain
+  bobhunter -d contoh.com --rate-limit=20 ubah rate limit Nuclei
+  bobhunter --setup                       ganti token & API key
+
+Scan hanya target yang masuk scope program atau yang Anda punya izinnya.""")
+    parser, p = p, p.add_argument_group("opsi")
+    p.add_argument("-h", "--help", action="help", help="tampilkan bantuan ini")
     p.add_argument("-d", "--domain", help="domain target, pisahkan dengan koma (kosong = ditanya)")
     p.add_argument("-rl", "--rate-limit", "--rate", type=positive, default=RATE_LIMIT, metavar="N",
                    help=f"request Nuclei per detik (default {RATE_LIMIT})")
@@ -575,8 +586,9 @@ def parse_args():
     p.add_argument("--no-cloud", action="store_true",
                    help="jangan unggah temuan ke dashboard ProjectDiscovery")
     p.add_argument("--setup", action="store_true", help="isi ulang token & API key")
-    p.add_argument("--version", action="version", version=f"bobhunter {VERSION}")
-    return p.parse_args()
+    p.add_argument("--version", action="version", version=f"bobhunter {VERSION}",
+                   help="tampilkan versi")
+    return parser.parse_args()
 
 
 def main():
