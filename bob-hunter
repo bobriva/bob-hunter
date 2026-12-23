@@ -1,0 +1,1785 @@
+#!/usr/bin/env python3
+"""bob-hunter - recon subdomain + scan Nuclei otomatis untuk bug bounty.
+
+Alur: cek token -> cek/pasang tools -> enumerasi subdomain -> httpx -> Nuclei -> Telegram.
+Hanya memakai pustaka standar Python, jadi tidak perlu pip install.
+"""
+
+import argparse
+import base64
+import csv
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import termios
+import threading
+import time
+import tty
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.client import HTTPException
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+# Pengaturan --nuclei: (nama, bawaan bob-hunter, bawaan Nuclei, (aman dari, sampai), (min, maks), penjelasan)
+NUCLEI_OPTIONS = {
+    "rate-limit": ("Rate limit", 10, 150, (1, 30), (1, 1000),
+                   "Request per detik, berlaku juga untuk httpx. Ikuti aturan program."),
+    "concurrency": ("Concurrency", 5, 25, (1, 10), (1, 500), "Jumlah template yang jalan bersamaan."),
+    "bulk-size": ("Bulk size", 25, 25, (1, 25), (1, 500), "Jumlah host yang diperiksa bersamaan per template."),
+    "timeout": ("Timeout (detik)", 10, 10, (5, 30), (1, 300), "Lama menunggu jawaban sebelum dianggap gagal."),
+    "retries": ("Retries", 1, 1, (0, 2), (0, 10), "Berapa kali request yang gagal diulang."),
+}
+MAX_SHOWN = 30           # temuan yang ditampilkan di layar, sisanya di laporan
+SOURCE_TIMEOUT = 600     # batas waktu tiap sumber subdomain (detik)
+SEVERITY = ("critical", "high", "medium", "low")
+UNUSED_TEMPLATES = ("cloud/", "code/", "dast/", "file/", "headless/")  # tidak dimuat Nuclei tanpa opsi khusus
+
+DATA = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "bob-hunter"
+CONFIG = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "bob-hunter/config.json"
+NUCLEI_CONFIG = CONFIG.with_name("nuclei.json")
+BIN = DATA / "bin"
+INSTALL_LOG = DATA / "pasang.log"
+
+HISTORY = DATA / "riwayat.json"
+
+# go.dev mengalihkan unduhan ke dl.google.com, yang menolak sebagian jaringan dengan 404.
+# Cadangannya proxy modul Go (paket toolchain resmi, dicek lewat sum.golang.org), lalu mirror
+# (dicek dengan checksum dari go.dev). Berkas yang tidak lolos pemeriksaan tidak pernah dipakai.
+GO_SOURCES = (("https://go.dev/dl/", "tar.gz"), ("https://proxy.golang.org/golang.org/toolchain/@v/v0.0.1-", "zip"),
+              ("https://goproxy.cn/golang.org/toolchain/@v/v0.0.1-", "zip"), ("https://mirrors.aliyun.com/golang/", "tar.gz"))
+# Cadangan modul Go; isinya tetap diperiksa Go lewat sum.golang.org.
+GO_PROXY = "https://proxy.golang.org|https://goproxy.cn|direct"
+OLD_NAME = "bobhunter"   # nama lama, untuk memindahkan atau menghapus sisa lama
+
+# Berkas milik Nuclei dkk. Yang belum ada sebelum pemasangan dicatat di MANIFEST,
+# supaya --uninstall hanya menghapus yang muncul karena bob-hunter.
+MANIFEST = DATA / "dibuat.json"
+TOOL_CONFIG = Path.home() / ("Library/Application Support" if sys.platform == "darwin" else ".config")
+SIDE_PATHS = [Path.home() / "nuclei-templates", Path.home() / ".cache/nuclei", Path.home() / ".pdcp",
+              *(TOOL_CONFIG / n for n in ("nuclei", "httpx", "subfinder", "uncover", "go/telemetry"))]
+
+# nama: (modul Go, wajib?) - yang tidak wajib dilewati jika gagal dipasang
+TOOLS = {
+    "assetfinder": ("github.com/tomnomnom/assetfinder", False),
+    "chaos": ("github.com/projectdiscovery/chaos-client/cmd/chaos", False),
+    "subfinder": ("github.com/projectdiscovery/subfinder/v2/cmd/subfinder", False),
+    "httpx": ("github.com/projectdiscovery/httpx/cmd/httpx", True),
+    "nuclei": ("github.com/projectdiscovery/nuclei/v3/cmd/nuclei", True),
+}
+
+# Teks yang wajib ada di `<tool> -h`: membedakan httpx dari paket Python bernama sama,
+# dan menolak Nuclei lama yang belum punya opsi yang dipakai bob-hunter.
+HELP_NEEDS = {
+    "httpx": ("multi-purpose HTTP toolkit",),
+    "nuclei": ("-jsonl", "-stats-json", "-scan-name", "-dashboard"),
+}
+
+# ───────────────────────────── Tampilan ─────────────────────────────
+
+TTY = sys.stdout.isatty()
+COLOR = TTY and "NO_COLOR" not in os.environ
+VERBOSE = False          # diaktifkan dengan -v
+
+
+def sgr(code):
+    return f"\033[{code}m" if COLOR else ""
+
+
+GREEN, RED, YELLOW, CYAN, GREY, BOLD, RESET = map(sgr, ("92", "91", "93", "96", "90", "1", "0"))
+SEV_COLOR = {"critical": sgr("1;95"), "high": RED, "medium": YELLOW, "low": sgr("94")}
+
+LOGO = r"""
+██████╗  ██████╗ ██████╗    ██╗  ██╗██╗   ██╗███╗   ██╗████████╗███████╗██████╗
+██╔══██╗██╔═══██╗██╔══██╗   ██║  ██║██║   ██║████╗  ██║╚══██╔══╝██╔════╝██╔══██╗
+██████╔╝██║   ██║██████╔╝██╗███████║██║   ██║██╔██╗ ██║   ██║   █████╗  ██████╔╝
+██╔══██╗██║   ██║██╔══██╗╚═╝██╔══██║██║   ██║██║╚██╗██║   ██║   ██╔══╝  ██╔══██╗
+██████╔╝╚██████╔╝██████╔╝   ██║  ██║╚██████╔╝██║ ╚████║   ██║   ███████╗██║  ██║
+╚═════╝  ╚═════╝ ╚═════╝    ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═══╝   ╚═╝   ╚══════╝╚═╝  ╚═╝
+""".strip("\n").splitlines()
+
+
+def banner():
+    logo = LOGO if shutil.get_terminal_size().columns >= 80 else ["  B O B - H U N T E R"]
+    width = max(map(len, logo))
+    if not COLOR:
+        print("\n\n" + "\n".join(logo))
+    else:
+        # Logo muncul dari kiri ke kanan dengan gradasi hijau -> biru.
+        print("\n\n" + "\n" * len(logo) + "\033[?25l", end="")
+        for end in range(4, width + 4, 4):
+            print(f"\033[{len(logo)}A", end="")
+            for line in logo:
+                print("".join(
+                    f"\033[38;2;{int(90 * x / width)};{255 - int(110 * x / width)};"
+                    f"{120 + int(135 * x / width)}m{line[x:x + 4]}"
+                    for x in range(0, min(end, len(line)), 4)) + "\033[0m")
+            sys.stdout.flush()
+            time.sleep(0.03)
+        print("\033[?25h", end="")
+    print(f"{YELLOW}{'Bismillahirrahmanirrahim'.center(width).rstrip()}{RESET}\n")
+    print(f"  {BOLD}Subdomain reconnaissance and bug bounty automation{RESET} {GREY}v{VERSION}{RESET}\n"
+          "  Tools ini gratis, pakai dengan bijak, tidak untuk kejahatan.\n\n"
+          f"  {YELLOW}[!]{RESET} Jadilah {BOLD}{GREEN}peretas etis{RESET}: scan hanya target yang masuk scope atau\n"
+          "      Anda punya izinnya. Risiko ditanggung pengguna.\n\n"
+          f"  {BOLD}{CYAN}Happy Hacking!{RESET}")
+
+
+def ok(msg):
+    print(f"  {GREEN}[✓]{RESET} {msg}")
+
+
+def warn(msg):
+    print(f"  {YELLOW}[!]{RESET} {msg}")
+
+
+def verbose(func, msg):
+    """Tampilkan rincian hanya pada mode -v."""
+    if VERBOSE:
+        func(msg)
+
+
+def die(msg):
+    print(f"{RED}[✗] {msg}{RESET}", file=sys.stderr)
+    sys.exit(1)
+
+
+def title(msg):
+    width = max(10, min(58, shutil.get_terminal_size().columns - 4))
+    line = "─" * width if not COLOR else "".join(
+        f"\033[38;2;{int(90 * x / width)};{255 - int(110 * x / width)};{120 + int(135 * x / width)}m─"
+        for x in range(width)) + RESET
+    print(f"\n  {BOLD}{msg}{RESET}\n  {line}")
+
+
+def printable(text):
+    """Buang karakter kontrol dari data target agar tidak mengacaukan terminal."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(text))
+
+
+class Spinner:
+    """Animasi satu baris; `text` boleh diganti saat berjalan."""
+
+    def __init__(self, text):
+        self.text, self.start = text, time.time()
+        self.lock, self.stop = threading.Lock(), threading.Event()
+        self.thread = threading.Thread(target=self._spin, daemon=True)
+
+    def _spin(self):
+        i = 0
+        while not self.stop.is_set():
+            mins, secs = divmod(int(time.time() - self.start), 60)
+            line = f"{self.text}  {mins:02d}:{secs:02d}"[:shutil.get_terminal_size().columns - 5]
+            with self.lock:
+                print(f"\r\033[K  {CYAN}{'⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[i % 10]}{RESET} {line}", end="", flush=True)
+            i += 1
+            self.stop.wait(0.1)
+
+    def log(self, func, msg):
+        with self.lock:
+            if TTY:
+                print("\r\033[K", end="")
+            func(msg)
+
+    def __enter__(self):
+        if TTY:
+            self.thread.start()
+        else:
+            print(f"  ... {self.text}", flush=True)
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        if TTY:
+            self.thread.join()
+            print("\r\033[K", end="", flush=True)
+
+
+# ─────────────────────────── HTTP & Telegram ───────────────────────────
+
+def http(url, data=None, headers=None, timeout=30):
+    """Kembalikan (status, body). Status 0 berarti jaringan gagal."""
+    req = urllib.request.Request(url, data, {"User-Agent": "Mozilla/5.0", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return res.status, res.read()
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+    except (OSError, ValueError, urllib.error.URLError):
+        return 0, b""
+    except Exception:  # http.client: koneksi terputus di tengah jalan, dll.
+        return 0, b""
+
+
+def telegram(cfg, method, file=None, **fields):
+    url = f"https://api.telegram.org/bot{urllib.parse.quote(cfg['TELEGRAM_BOT_TOKEN'], safe=':')}/{method}"
+    if not fields:
+        return http(url)[0]  # form kosong ditolak Telegram dengan 400, walau tokennya benar
+    boundary = uuid.uuid4().hex
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+             for k, v in fields.items()]
+    if file:
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="document"; '
+                     f'filename="{file.name}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()
+                     + file.read_bytes() + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return http(url, b"".join(parts),
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"}, 120 if file else 30)[0]
+
+
+def notify(cfg, text, files=()):
+    """Kirim pesan dan berkas ke Telegram. Kembalikan keterangan statusnya."""
+    if not (cfg["TELEGRAM_BOT_TOKEN"] and cfg["TELEGRAM_CHAT_ID"]):
+        return f"{GREY}- tidak aktif (opsional, atur: bob-hunter --setup){RESET}"
+    chat = cfg["TELEGRAM_CHAT_ID"]
+    sent = telegram(cfg, "sendMessage", chat_id=chat, text=text[:4000]) == 200
+    failed = [f.name for f in files if telegram(cfg, "sendDocument", f, chat_id=chat) != 200]
+    if not sent or failed:
+        return f"{RED}✗ gagal terkirim: {', '.join(([] if sent else ['pesan']) + failed)}{RESET}"
+    return f"{GREEN}✓ terkirim{RESET}" + (f" ({', '.join(f.name for f in files)})" if files else "")
+
+
+# ─────────────────────────── Token / API key ───────────────────────────
+
+# Tiap pemeriksa mengembalikan status HTTP dari layanan terkait.
+CREDENTIALS = {
+    "TELEGRAM_BOT_TOKEN": (
+        "Telegram bot token", "opsional, untuk kirim hasil scan; buat lewat @BotFather",
+        lambda c: telegram(c, "getMe")),
+    "TELEGRAM_CHAT_ID": (
+        "Telegram chat ID", "cek lewat @userinfobot, lalu kirim /start ke bot Anda",
+        lambda c: telegram(c, "getChat", chat_id=c["TELEGRAM_CHAT_ID"])),
+    "PDCP_API_KEY": (
+        "ProjectDiscovery API key", "opsional, untuk unggah temuan ke dashboard",
+        lambda c: http("https://api.projectdiscovery.io/v1/user",
+                       headers={"X-Api-Key": c["PDCP_API_KEY"]})[0]),
+}
+
+
+PDCP_GUIDE = f"""    Cara mendapatkannya (gratis):
+      1. Daftar atau login di {CYAN}https://cloud.projectdiscovery.io/{RESET}
+      2. Klik foto profil Anda, lalu buka menu {BOLD}API Key{RESET}
+      3. Salin API key, lalu tempel di bawah"""
+
+
+REJECTED = {
+    "TELEGRAM_BOT_TOKEN": "salin ulang seluruh token dari @BotFather, bentuknya 123456789:AAxxxx",
+    "TELEGRAM_CHAT_ID": "pastikan angkanya benar dan Anda sudah mengirim /start ke bot Anda",
+    "PDCP_API_KEY": "salin ulang API key dari dashboard",
+}
+
+
+def clean_paste(text):
+    """Rapikan hasil tempel: kode terminal, spasi, dan token Telegram yang tertempel berulang."""
+    text = re.sub(r"\s+", "", re.sub(r"\033\[[\d;]*[~A-Za-z]|[\x00-\x08\x0e-\x1f\x7f]", "", text))
+    token = re.match(r"(?:bot)?(\d{6,}:[\w-]{30,}?)(?:\1)*$", text)
+    return token[1] if token else text
+
+
+def ask_value(prompt, secret):
+    """Tempelan terlihat saat diisi; setelah Enter, token disamarkan agar aman di screenshot."""
+    raw = input(prompt)
+    value = clean_paste(raw)
+    if secret and TTY and len(value) > 12:
+        rows = (len(prompt + raw) - 1) // shutil.get_terminal_size().columns + 1
+        print(f"\033[{rows}A\r\033[J{prompt}{value[:4]}{'•' * 8}{value[-4:]}")
+    return value
+
+
+def save_config(cfg, path=CONFIG):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        json.dump(cfg, f, indent=2)
+    tmp.replace(path)
+
+
+def load_credentials(force):
+    """Pakai environment variable / config; tanyakan hanya yang belum ada atau ditolak."""
+    try:
+        saved = json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    env = {k: os.getenv(k, "") for k in CREDENTIALS}
+    env["PDCP_API_KEY"] = env["PDCP_API_KEY"] or os.getenv("CHAOS_KEY", "")
+    cfg = {k: env[k] or saved.get(k, "") for k in CREDENTIALS}
+    interactive = sys.stdin.isatty()
+
+    verbose(title, "Token & API key")
+    titled = VERBOSE
+    for key, (label, hint, check) in CREDENTIALS.items():
+        if key == "TELEGRAM_CHAT_ID" and not cfg["TELEGRAM_BOT_TOKEN"]:
+            cfg[key] = ""
+            continue
+        # Semua opsional: yang pernah dilewati tidak ditanyakan lagi kecuali lewat --setup.
+        ask = interactive and (force or (not cfg[key] and key not in saved))
+        while True:
+            if ask:
+                if not titled:
+                    title("Token & API key")
+                    titled = True
+                print(f"\n  {BOLD}{label}{RESET} {GREY}({hint}){RESET}")
+                if key == "PDCP_API_KEY":
+                    print(PDCP_GUIDE)
+                prompt = "    Isi, atau Enter untuk lewati: "
+                cfg[key] = ask_value(prompt, key != "TELEGRAM_CHAT_ID")
+                saved[key] = cfg[key]
+            if not cfg[key]:
+                note = "dilewati, hasil hanya disimpan di komputer ini" if key == "PDCP_API_KEY" else "dilewati"
+                if ask or VERBOSE:
+                    print(f"  {GREY}[-] {label}: {note} (isi kapan saja: bob-hunter --setup){RESET}")
+                break
+            with Spinner(f"Memeriksa {label}"):
+                status = check(cfg)
+            if status == 200:
+                if ask or VERBOSE:
+                    ok(f"{label}: valid")
+                break
+            # ProjectDiscovery menolak key salah dengan 401; 403 bisa berasal dari proteksi bot.
+            if status not in ((401,) if key == "PDCP_API_KEY" else (400, 401, 403, 404)):
+                warn(f"{label}: tidak bisa diperiksa (jaringan/layanan), tetap dipakai")
+                break
+            warn(f"{label}: ditolak\n      {REJECTED[key][0].upper()}{REJECTED[key][1:]}")
+            if not interactive:
+                cfg[key] = ""
+                break
+            ask = True
+        if key == "TELEGRAM_BOT_TOKEN" and not cfg[key] and ask:
+            saved.pop("TELEGRAM_CHAT_ID", None)
+    if interactive:
+        save_config(saved)
+    return cfg
+
+
+# ─────────────────────────── Pemasangan tools ───────────────────────────
+
+def output_of(*cmd):
+    """Output perintah, atau None bila tidak bisa dijalankan."""
+    try:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             timeout=30, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None if res.returncode < 0 else res.stdout.decode(errors="ignore")
+
+
+def find_tool(name):
+    """Cari tool yang benar-benar bisa dijalankan, bukan sekadar ada filenya."""
+    for path in (BIN / name, shutil.which(name), Path.home() / "go/bin" / name):
+        if path and os.access(path, os.X_OK):
+            text = output_of(str(path), "-h")
+            if text and all(need in text for need in HELP_NEEDS.get(name, ())):
+                return str(path)
+    return None
+
+
+def find_go():
+    """Kembalikan (path, versi) Go yang masih bisa dipakai, tanpa memperbaruinya.
+
+    Go >= 1.21 bisa mengambil toolchain lebih baru sendiri saat memasang tools.
+    """
+    for path in (shutil.which("go"), "/usr/local/go/bin/go", DATA / "go/bin/go"):
+        if path and os.access(path, os.X_OK):
+            match = re.search(r"go version go((\d+)\.(\d+)\S*)", output_of(str(path), "version") or "")
+            if match and (int(match[2]), int(match[3])) >= (1, 21):
+                return str(path), match[1]
+    return None, None
+
+
+def go_releases():
+    """Info berkas Go untuk komputer ini dari go.dev: versi terbaru, lalu versi sebelumnya."""
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64",
+            "armv7l": "armv6l", "armv6l": "armv6l", "i686": "386"}.get(platform.machine().lower())
+    system = platform.system().lower()
+    status, body = http("https://go.dev/dl/?mode=json")
+    if status != 200:
+        raise RuntimeError("tidak bisa menghubungi go.dev, cek internet")
+    try:
+        found = [f for release in json.loads(body) for f in release["files"]
+                 if (f["os"], f["arch"], f["kind"]) == (system, arch, "archive")]
+    except (ValueError, LookupError, TypeError):
+        found = []
+    if not found:
+        raise RuntimeError(f"Go tidak tersedia untuk {system} {platform.machine()}")
+    return found
+
+
+def download(url, dest, size, spin):
+    """Unduh ke berkas; bila terputus, dilanjutkan dari bagian terakhir. size None = tanya server."""
+    label, error = spin.text, "koneksi terputus"
+    for attempt in range(6):
+        have = dest.stat().st_size if dest.exists() else 0
+        if size and have >= size:
+            return
+        time.sleep(min(attempt * 2, 6))
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": f"bytes={have}-"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as res, \
+                    dest.open("ab" if res.status == 206 else "wb") as f:
+                have = f.tell()
+                size = size or have + int(res.headers.get("Content-Length") or 0) or None
+                while True:
+                    chunk = res.read(1 << 18)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    have += len(chunk)
+                    if size:
+                        spin.text = f"{label}  {have * 100 // size}% dari {size / 1e6:.0f} MB"
+            error = "koneksi terputus"
+        except urllib.error.HTTPError as e:
+            error = f"server menjawab {e.code}"
+            if e.code in (401, 403, 404, 410, 451):
+                break  # percuma diulang, pakai sumber lain
+        except (OSError, HTTPException) as e:
+            if getattr(e, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
+                raise RuntimeError("ruang disk penuh")
+            error = str(getattr(e, "reason", None) or e) or error
+    have = dest.stat().st_size if dest.exists() else 0
+    if not size or have < size:
+        raise RuntimeError(f"unduhan berhenti di {have / 1e6:.0f} MB, {error}")
+
+
+def verified(archive, info):
+    """Cocokkan dengan checksum resmi: go.dev untuk tar.gz, sum.golang.org untuk paket toolchain."""
+    if archive.suffix != ".zip":
+        digest = hashlib.sha256()
+        with archive.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest() == info["sha256"]
+    version = "v0.0.1-" + archive.stem
+    _, body = http(f"https://sum.golang.org/lookup/golang.org/toolchain@{version}")
+    official = re.search(rf"^golang\.org/toolchain {re.escape(version)} h1:(\S+)$", body.decode(errors="ignore"), re.M)
+    total = hashlib.sha256()  # format "h1" milik Go: hash dari daftar hash tiap berkas
+    with zipfile.ZipFile(archive) as z:
+        for name in sorted(z.namelist()):
+            digest = hashlib.sha256()
+            with z.open(name) as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+            total.update(f"{digest.hexdigest()}  {name}\n".encode())
+    return bool(official) and base64.b64encode(total.digest()).decode() == official[1]
+
+
+def fetch_go(spin):
+    """Unduh Go dari sumber pertama yang berhasil dan lolos checksum resmi."""
+    label, errors = spin.text, []
+    for info in go_releases():
+        base = info["filename"][:-len(".tar.gz")]
+        for source, kind in GO_SOURCES:
+            host = source.split("/")[2]
+            name = f"{base}.{kind}" if kind != "zip" else base.replace("armv6l", "arm") + ".zip"
+            archive = DATA / name
+            spin.text = f"{label} dari {host}"
+            try:
+                download(source + name, archive, info["size"] if kind != "zip" else None, spin)
+                spin.text = "Memeriksa keaslian Go"
+                if verified(archive, info):
+                    return archive
+                errors.append(f"{host}: checksum tidak cocok")
+            except RuntimeError as e:
+                if "disk" in str(e):
+                    raise
+                errors.append(f"{host}: {e}")
+            except (zipfile.BadZipFile, EOFError):
+                errors.append(f"{host}: berkas rusak")
+            archive.unlink(missing_ok=True)
+    with INSTALL_LOG.open("a", encoding="utf-8") as log:
+        log.write("== go\n" + "\n".join(errors) + "\n")
+    raise RuntimeError(f"gagal diunduh dari {len(GO_SOURCES)} sumber")
+
+
+def unpack_go(archive):
+    shutil.rmtree(DATA / "go", ignore_errors=True)
+    if archive.suffix != ".zip":
+        with tarfile.open(archive) as tar:
+            tar.extractall(DATA, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+        return
+    temp = DATA / "go-zip"
+    shutil.rmtree(temp, ignore_errors=True)
+    with zipfile.ZipFile(archive) as z:
+        z.extractall(temp)
+    next((temp / "golang.org").iterdir()).rename(DATA / "go")
+    shutil.rmtree(temp, ignore_errors=True)
+    for folder in ("bin", "pkg/tool"):  # zip tidak menyimpan izin eksekusi
+        for path in (DATA / "go" / folder).rglob("*"):
+            path.chmod(0o755)
+
+
+def install_go(spin):
+    """Pasang Go di folder bob-hunter; Go milik sistem tidak disentuh."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    archive = fetch_go(spin)
+    spin.text = "Membuka paket Go"
+    unpack_go(archive)
+    archive.unlink()
+    return str(DATA / "go/bin/go")
+
+
+def row(good, name, note):
+    print(f"  {GREEN}✓{RESET} {name:<13}{GREY}{note}{RESET}" if good else f"  {RED}✗ {name:<13}{note}{RESET}")
+
+
+def ensure_go():
+    """Pakai Go yang ada bila masih layak, kalau tidak pasang sendiri. Kembalikan (go, error)."""
+    go, version = find_go()
+    if go:
+        return go, version, None
+    try:
+        with Spinner("Mengunduh Go") as spin:
+            install_go(spin)
+        go, version = find_go()
+        return go, version, None if go else "terpasang tetapi tidak bisa dijalankan di sistem ini"
+    except (RuntimeError, OSError, tarfile.TarError, zipfile.BadZipFile) as e:
+        return None, None, str(e)
+
+
+def memory_gb():
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+    except (OSError, ValueError):
+        return 99
+
+
+def build_error(output):
+    """Ringkas output Go menjadi satu penyebab yang mudah dimengerti."""
+    if re.search(r"no space left|disk quota", output):
+        return "ruang disk penuh"
+    if re.search(r"signal: killed|cannot allocate memory|out of memory", output):
+        return "RAM tidak cukup untuk memasang"
+    if re.search(r"dial tcp|i/o timeout|TLS handshake|unexpected EOF|connection re(set|fused)|no such host", output):
+        return "koneksi terputus saat mengunduh"
+    lines = output.strip().splitlines()
+    return printable(lines[-1])[:120] if lines else "tidak bisa dijalankan setelah dipasang"
+
+
+def build_tool(go, name, label):
+    """Kompilasi satu tool. Kembalikan None bila berhasil, atau penyebab gagalnya."""
+    build = DATA / "build"
+    flags = "-modcacherw" + (" -p=1" if memory_gb() < 4 else "")  # hemat RAM di VPS kecil
+    env = {**os.environ, "GOBIN": str(BIN), "GOPATH": str(build), "GOCACHE": str(build / "cache"),
+           "GOTMPDIR": str(build), "GOTOOLCHAIN": "auto", "GOFLAGS": flags, "CGO_ENABLED": "0",
+           "GOPROXY": os.getenv("GOPROXY") or GO_PROXY}
+    for var in ("GOOS", "GOARCH", "GOROOT"):
+        env.pop(var, None)
+    build.mkdir(parents=True, exist_ok=True)
+    (BIN / name).unlink(missing_ok=True)  # Go menolak menimpa berkas yang rusak
+    with Spinner(label):
+        res = subprocess.run([go, "install", f"{TOOLS[name][0]}@latest"], env=env, cwd=DATA,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, errors="ignore")
+        if res.returncode == 0 and find_tool(name):
+            return None
+    with INSTALL_LOG.open("a", encoding="utf-8") as log:
+        log.write(f"== {name}\n{res.stdout}\n")
+    return build_error(res.stdout if res.returncode else "")
+
+
+def ensure_tools():
+    """Periksa dan pasang kebutuhan. Kembalikan (lokasi tools, {nama: penyebab gagal})."""
+    with Spinner("Memeriksa Go dan tools"), ThreadPoolExecutor(len(TOOLS)) as pool:
+        paths = dict(zip(TOOLS, pool.map(find_tool, TOOLS)))
+    missing = [name for name, path in paths.items() if not path]
+    if not missing:
+        go, version = find_go()
+        if VERBOSE:
+            title("Kebutuhan")
+            for name, path in ([("go", f"{go} ({version})")] if go else []) + list(paths.items()):
+                row(True, name, path)
+        return paths, {}
+
+    title("Pemasangan")
+    print(f"  {GREY}Hanya sekali, beberapa menit. Jangan tutup terminal ini.{RESET}\n")
+    INSTALL_LOG.unlink(missing_ok=True)
+    go, version, error = ensure_go()
+    row(go, "go", f"siap ({version})" if go else error)
+    if not go:
+        return paths, {"go": error}
+    for name, path in paths.items():
+        if path:
+            row(True, name, "siap")
+    BIN.mkdir(parents=True, exist_ok=True)
+    own_go, problems = str(DATA / "go/bin/go"), {}
+    for i, name in enumerate(missing, 1):
+        label = f"Memasang {name} ({i}/{len(missing)})"
+        error = build_tool(go, name, label)
+        if error and go != own_go and not re.search(r"disk|RAM|koneksi", error):
+            # Go bawaan sistem kadang bermasalah; coba sekali lagi dengan Go terbaru sendiri.
+            try:
+                with Spinner("Mengunduh Go terbaru") as spin:
+                    go = install_go(spin)
+                error = build_tool(go, name, label)
+            except (RuntimeError, OSError, tarfile.TarError, zipfile.BadZipFile):
+                pass
+        if error:
+            problems[name] = error
+        else:
+            paths[name] = find_tool(name)
+        row(not error, name, error or "terpasang")
+    shutil.rmtree(DATA / "build", ignore_errors=True)  # cache kompilasi, bisa beberapa GB
+    return paths, problems
+
+
+def manual_commands(go, missing):
+    """Perintah pasang manual, siap salin."""
+    lines = []
+    if not go:
+        try:
+            info = go_releases()[0]
+            curls = " || ".join(f"curl -fLO {source}{info['filename']}" for source, kind in GO_SOURCES if kind != "zip")
+            check = "sha256sum" if shutil.which("sha256sum") else "shasum -a 256"
+            lines.append(("go", f'mkdir -p "{DATA}" && cd "{DATA}" && ({curls}) && '
+                                f'echo "{info["sha256"]}  {info["filename"]}" | {check} -c && '
+                                f'tar -xzf {info["filename"]}'))
+        except RuntimeError:
+            lines.append(("go", "unduh dan pasang dari https://go.dev/dl"))
+    for name in missing:
+        lines.append((name, f'CGO_ENABLED=0 GOPROXY="{GO_PROXY}" GOBIN="{BIN}" "{go or DATA / "go/bin/go"}" install {TOOLS[name][0]}@latest'))
+    return [(name, line.replace(f'"{Path.home()}/', '"$HOME/')) for name, line in lines]
+
+
+def install_help(paths, problems):
+    """Jelaskan mengapa scan belum bisa jalan dan langkah berikutnya."""
+    missing = [name for name, path in paths.items() if not path]
+    causes = " ".join(problems.values())
+    steps = []
+    if "disk" in causes:
+        steps.append(("Kosongkan disk, butuh sekitar 5 GB. Cek dengan:", "df -h ~"))
+    if "RAM" in causes:
+        sudo = "" if os.geteuid() == 0 else "sudo "
+        steps.append(("Tambah swap 4 GB:", f"{sudo}fallocate -l 4G /swapfile && {sudo}chmod 600 /swapfile && "
+                      f"{sudo}mkswap /swapfile && {sudo}swapon /swapfile"))
+    steps.append(("Pastikan internet stabil, lalu lanjutkan pemasangan dengan:", "bob-hunter"))
+    steps.append(("Kalau masih gagal, lihat cara pasang manual dengan:", "bob-hunter --tools"))
+    title("Pemasangan belum selesai")
+    print(f"  Scan belum bisa dimulai. Yang belum terpasang:\n  {BOLD}{', '.join(missing)}{RESET}\n\n"
+          f"  {BOLD}Yang perlu Anda lakukan:{RESET}\n")
+    for i, (text, command) in enumerate(steps, 1):
+        print(f"  {BOLD}{i}.{RESET} {text}\n     {CYAN}{command}{RESET}\n")
+    print(f"  {GREY}Token dan API key sudah tersimpan, tidak akan ditanya lagi.{RESET}")
+    if INSTALL_LOG.exists():
+        print(f"  {GREY}Rincian error: {INSTALL_LOG}{RESET}")
+    print()
+
+
+def show_tools():
+    """--tools: periksa Go dan semua tools tanpa memasang, beri cara manual bila ada yang kurang."""
+    title("Status tools")
+    with Spinner("Memeriksa Go dan tools"), ThreadPoolExecutor(len(TOOLS)) as pool:
+        go, version = find_go()
+        paths = dict(zip(TOOLS, pool.map(find_tool, TOOLS)))
+    row(go, "go", f"{go} ({version})" if go else "belum ada, atau lebih lama dari 1.21")
+    for name, path in paths.items():
+        row(path, name, path or "belum terpasang")
+    missing = [name for name, path in paths.items() if not path]
+    if not missing:
+        print(f"\n  {GREEN}Semua siap dipakai.{RESET} Mulai dengan: {CYAN}bob-hunter{RESET}\n")
+        return 0
+    title("Cara otomatis")
+    print(f"  Jalankan ini, yang belum ada akan dipasang:\n\n     {CYAN}bob-hunter{RESET}")
+    title("Cara manual")
+    print("  Kalau cara otomatis gagal, jalankan satu per satu dari atas:\n")
+    for name, command in manual_commands(go, missing):
+        print(f"  {BOLD}{name}{RESET}\n     {CYAN}{command}{RESET}\n")
+    print(f"  Setelah itu cek lagi: {CYAN}bob-hunter --tools{RESET}\n")
+    return 1
+
+
+def migrate():
+    """Pindahkan data dari nama lama (bobhunter) dan catat keadaan awal komputer."""
+    for new in (DATA, CONFIG.parent):
+        old = new.parent / OLD_NAME
+        if old.is_dir() and not new.exists():
+            old.rename(new)
+    if not DATA.exists():
+        DATA.mkdir(parents=True)
+        MANIFEST.write_text(json.dumps([str(p) for p in SIDE_PATHS if not p.exists()]))
+    for link in command_links(OLD_NAME):
+        try:
+            link.unlink()
+        except OSError:
+            pass
+
+
+def command_links(*names):
+    """Symlink perintah yang dibuat script ini."""
+    links = [d / n for d in (Path.home() / ".local/bin", Path("/usr/local/bin")) for n in names]
+    return [p for p in links if p.is_symlink()
+            and os.path.basename(os.readlink(p)) in ("bob-hunter", OLD_NAME)]
+
+
+PATH_LINE = 'export PATH="$HOME/.local/bin:$PATH"'
+
+
+def size_of(path):
+    total = 0
+    for folder, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def uninstall():
+    """Hapus semua yang dipasang atau dibuat bob-hunter, setelah dikonfirmasi."""
+    try:
+        side = [Path(p) for p in json.loads(MANIFEST.read_text())]
+    except (OSError, ValueError, TypeError):
+        side = []
+    side = [p for p in side if p in SIDE_PATHS]
+    folders = [DATA, DATA.parent / OLD_NAME, CONFIG.parent, CONFIG.parent.parent / OLD_NAME, *side]
+    folders = [p for p in folders if p.is_dir() and not p.is_symlink()]
+    links = command_links("bob-hunter", OLD_NAME)
+    blocks = [f"\n# {name}\n{PATH_LINE}\n" for name in ("bob-hunter", OLD_NAME)]
+    rcs = [rc for rc in (Path.home() / n for n in (".bashrc", ".zshrc", ".profile"))
+           if rc.is_file() and any(b in rc.read_text(errors="surrogateescape") for b in blocks)]
+    kept = [p for p in SIDE_PATHS if p.exists() and p not in side]
+
+    title("Hapus bob-hunter")
+    if not (folders or links or rcs):
+        ok("Tidak ada yang perlu dihapus.")
+    else:
+        print("  Yang akan dihapus permanen, termasuk token dan API key tersimpan:\n")
+        for p in folders:
+            print(f"    {RED}-{RESET} {p} {GREY}({size_of(p) / 1e6:.1f} MB){RESET}")
+        for p in links:
+            print(f"    {RED}-{RESET} {p} {GREY}(perintah){RESET}")
+        for p in rcs:
+            print(f"    {RED}-{RESET} baris PATH bob-hunter di {p}")
+        try:
+            answer = input(f"\n  {BOLD}Ketik 'hapus' untuk melanjutkan:{RESET} ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() != "hapus":
+            warn("Dibatalkan, tidak ada yang dihapus.")
+            return 1
+        failed = []
+        for p in folders:
+            shutil.rmtree(p, onerror=lambda _f, path, exc: failed.append(f"{path}: {exc[1]}"))
+        for p in links:
+            try:
+                p.unlink()
+            except OSError as e:
+                failed.append(str(e))
+        for rc in rcs:
+            try:
+                text = rc.read_text(errors="surrogateescape")
+                for block in blocks:
+                    text = text.replace(block, "")
+                rc.write_text(text, errors="surrogateescape")
+            except OSError as e:
+                failed.append(str(e))
+        if failed:
+            warn("Sebagian gagal dihapus:\n      " + "\n      ".join(failed[:5]))
+            return 1
+        ok("Semua sudah dihapus.")
+    if kept:
+        print(f"\n  {GREY}Tidak disentuh, karena sudah ada sebelum bob-hunter atau asalnya tidak tercatat:{RESET}")
+        for p in kept:
+            print(f"    {GREY}{p}{RESET}")
+    print(f"\n  Hasil scan (folder hasil-*) dan folder script ini tidak ikut dihapus:\n"
+          f"    {Path(__file__).resolve().parent}\n")
+    return 0
+
+
+def nuclei_settings():
+    """Angka yang dipakai: hasil atur lewat --nuclei, selebihnya bawaan bob-hunter."""
+    try:
+        saved = json.loads(NUCLEI_CONFIG.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    values = {}
+    for key, (_, default, _, _, (low, high), _) in NUCLEI_OPTIONS.items():
+        value = saved.get(key) if isinstance(saved, dict) else None
+        values[key] = value if type(value) is int and low <= value <= high else default
+    return values
+
+
+def read_key():
+    """Baca satu tombol: up, down, enter, quit, atau lainnya."""
+    fd = sys.stdin.fileno()
+    before = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        key = os.read(fd, 1)
+        while key[:1] == b"\033" and len(key) < 3 and select.select([fd], [], [], 0.05)[0]:
+            key += os.read(fd, 1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, before)
+    return {b"\033[A": "up", b"\033OA": "up", b"k": "up", b"\033[B": "down", b"\033OB": "down", b"j": "down",
+            b"\n": "enter", b"\r": "enter", b"\033": "quit", b"q": "quit", b"": "quit"}.get(key, "")
+
+
+def nuclei_menu():
+    """--nuclei: atur kecepatan scan lewat menu. Setiap perubahan langsung disimpan."""
+    values = nuclei_settings()
+    interactive = TTY and sys.stdin.isatty()
+    entries = [*NUCLEI_OPTIONS, "reset", "done"] if interactive else list(NUCLEI_OPTIONS)
+    chosen, message = 0, ""
+
+    def screen():
+        lines = [f"    {GREY}{'':<17}{'Sekarang':>8}   {'Bob-hunter':>10}   {'Nuclei':>6}   {'Aman':>7}{RESET}"]
+        for i, key in enumerate(entries):
+            active = interactive and i == chosen
+            mark = f"{CYAN}❯{RESET}" if active else " "
+            bold = BOLD + CYAN if active else ""
+            if key in NUCLEI_OPTIONS:
+                name, default, original, (low, high), _, _ = NUCLEI_OPTIONS[key]
+                color = GREEN if low <= values[key] <= high else YELLOW
+                lines.append(f"  {mark} {bold}{name:<17}{RESET}{color}{values[key]:>8}{RESET}   {default:>10}   "
+                             f"{original:>6}   {f'{low} - {high}':>7}")
+            else:
+                text = "Kembalikan semua ke bawaan bob-hunter" if key == "reset" else "Selesai"
+                lines += ([""] if key == "reset" else []) + [f"  {mark} {bold}{text}{RESET}"]
+        if interactive:
+            key = entries[chosen]
+            lines += ["", f"  {NUCLEI_OPTIONS[key][5] if key in NUCLEI_OPTIONS else ''}", f"  {message}"]
+        return lines
+
+    title("Pengaturan Nuclei")
+    if not interactive:
+        print("\n".join(screen()))
+        return 0
+    print(f"  {GREY}Panah atas/bawah: pilih   Enter: ubah   q: selesai{RESET}\n")
+    drawn = 0
+    while True:
+        lines = screen()
+        print((f"\033[{drawn}A" if drawn else "") + "\r\033[J" + "\n".join(lines), flush=True)
+        drawn = len(lines)
+        key, entry = read_key(), entries[chosen]
+        if key in ("up", "down"):
+            chosen, message = (chosen + (1 if key == "down" else -1)) % len(entries), ""
+        elif key == "quit" or (key == "enter" and entry == "done"):
+            break
+        elif key == "enter" and entry == "reset":
+            values = {k: option[1] for k, option in NUCLEI_OPTIONS.items()}
+            save_config(values, NUCLEI_CONFIG)
+            message = f"{GREEN}✓ Semua kembali ke bawaan bob-hunter{RESET}"
+        elif key == "enter":
+            name, _, _, (safe_low, safe_high), (low, high), _ = NUCLEI_OPTIONS[entry]
+            # Baris pesan terakhir dipakai untuk mengetik angka.
+            text = input(f"\033[1A\r\033[K  {BOLD}{name} baru{RESET} ({low}-{high}, Enter = batal): ").strip()
+            if not text:
+                message = f"{GREY}Tidak diubah{RESET}"
+            elif not re.fullmatch(r"[0-9]{1,4}", text) or not low <= int(text) <= high:
+                message = f"{RED}✗ Harus angka {low} sampai {high}{RESET}"
+            else:
+                values[entry] = int(text)
+                save_config(values, NUCLEI_CONFIG)
+                message = f"{GREEN}✓ {name} disimpan: {values[entry]}{RESET}"
+                if values[entry] > safe_high:
+                    message += f" {YELLOW}(di atas batas aman, bisa membebani target){RESET}"
+                elif values[entry] < safe_low:
+                    message += f" {YELLOW}(terlalu kecil, hasil bisa terlewat){RESET}"
+    print(f"\n  Dipakai otomatis di scan berikutnya. Mulai dengan: {CYAN}bob-hunter{RESET}\n")
+    return 0
+
+
+class UpdateCheck:
+    """Tanya GitHub di latar belakang apakah ada versi baru, tanpa memperlambat bob-hunter."""
+
+    def __init__(self):
+        self.available = False
+        self.thread = threading.Thread(target=self._check, daemon=True)
+        self.thread.start()
+
+    def _check(self):
+        repo = Path(__file__).resolve().parent
+        if not (repo / ".git").exists():
+            return
+        head = output_of("git", "-C", str(repo), "rev-parse", "HEAD", "--abbrev-ref", "HEAD") or ""
+        remote = output_of("git", "-C", str(repo), "-c", "credential.helper=", "ls-remote", "origin", "refs/heads/main") or ""
+        found = re.search(r"^([0-9a-f]{40})\s+refs/heads/main$", remote, re.M)
+        local = head.split()
+        self.available = bool(found and len(local) == 2 and local[1] == "main" and local[0] != found[1])
+
+    def ready(self):
+        self.thread.join(2)
+        return self.available
+
+
+def update():
+    """--update: samakan folder clone dengan versi terbaru di GitHub."""
+    repo = Path(__file__).resolve().parent
+    title("Pembaruan")
+
+    def git(*args):
+        try:
+            res = subprocess.run(["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, errors="ignore", timeout=120,
+                                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        except FileNotFoundError:
+            raise RuntimeError("git belum terpasang")
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("GitHub tidak merespons, coba lagi nanti")
+        if res.returncode:
+            lines = res.stderr.strip().splitlines()
+            if re.search(r"unable to access|Could not resolve|Connection|timed out", res.stderr):
+                raise RuntimeError("GitHub tidak bisa dihubungi, cek internet lalu coba lagi")
+            raise RuntimeError(printable(lines[-1]) if lines else f"git {args[0]} gagal")
+        return res.stdout.strip()
+
+    try:
+        if not (repo / ".git").exists():
+            raise RuntimeError(f"{repo} bukan hasil git clone, pasang ulang lewat git clone")
+        if git("rev-parse", "--abbrev-ref", "HEAD") != "main":
+            raise RuntimeError(f"folder {repo} tidak berada di branch main")
+        with Spinner("Memeriksa versi terbaru"):
+            git("fetch", "--quiet", "origin", "main")
+        old, new = git("rev-parse", "HEAD"), git("rev-parse", "FETCH_HEAD")
+        if old == new:
+            print(f"  {GREEN}✓{RESET} Sudah versi terbaru: {VERSION} {GREY}({new[:7]}){RESET}\n")
+            return 0
+        changed = git("status", "--porcelain", "--untracked-files=no")
+        if changed:
+            print(f"  {RED}✗ Ada berkas yang Anda ubah sendiri, jadi pembaruan dibatalkan:{RESET}\n    "
+                  + "\n    ".join(line.split(maxsplit=1)[-1] for line in changed.splitlines())
+                  + f"\n\n  Untuk membuang perubahan itu dan memperbarui:\n\n"
+                  f"     {CYAN}git -C \"{repo}\" checkout -- . && bob-hunter --update{RESET}\n")
+            return 1
+        # Riwayat repo bisa ditulis ulang, jadi dipakai reset, bukan pull. Versi lama tetap bisa dikembalikan.
+        git("update-ref", "refs/bob-hunter/sebelumnya", old)
+        git("reset", "--quiet", "--hard", new)
+        match = re.search(r'^VERSION = "([^"]+)"', Path(__file__).resolve().read_text(encoding="utf-8"), re.M)
+    except RuntimeError as e:
+        print(f"  {RED}✗ Gagal: {e}{RESET}\n")
+        return 1
+    print(f"  {GREEN}✓{RESET} Berhasil diperbarui ke {BOLD}{match[1] if match else 'versi terbaru'}{RESET} "
+          f"{GREY}({old[:7]} → {new[:7]}){RESET}\n"
+          f"  {GREY}Token, tools, dan hasil scan tidak berubah.{RESET}\n\n  Mulai dengan: {CYAN}bob-hunter{RESET}\n")
+    return 0
+
+
+def link_command():
+    """Daftarkan perintah `bob-hunter` supaya bisa dipanggil dari folder mana pun."""
+    me = Path(__file__).resolve()
+    found = shutil.which("bob-hunter")
+    if found and Path(found).resolve() == me:
+        return
+    on_path = os.getenv("PATH", "").split(os.pathsep)
+    local = Path.home() / ".local/bin"
+    folder = next((d for d in (local, Path("/usr/local/bin"))
+                   if str(d) in on_path and (os.access(d, os.W_OK) or d == local)), local)
+    link = folder / "bob-hunter"
+    if link.exists() and not link.is_symlink():
+        warn(f"{link} sudah ada dan bukan milik repo ini, tidak ditimpa.")
+        return
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(me)
+        print()
+        ok(f"Perintah {BOLD}bob-hunter{RESET} terdaftar di {link}")
+        if str(folder) not in on_path:
+            shell = os.path.basename(os.getenv("SHELL", "bash"))
+            rc = Path.home() / {"zsh": ".zshrc", "bash": ".bashrc"}.get(shell, ".profile")
+            if not rc.exists() or PATH_LINE not in rc.read_text(errors="ignore"):
+                with rc.open("a") as f:
+                    f.write(f"\n# bob-hunter\n{PATH_LINE}\n")
+            warn(f"PATH ditambahkan di {rc}. Buka terminal baru agar perintahnya dikenali.")
+    except OSError as e:
+        warn(f"Perintah bob-hunter gagal didaftarkan: {e}")
+
+
+# ─────────────────────────── Enumerasi subdomain ───────────────────────────
+
+HOSTNAME = re.compile(r"(?=.{4,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9-]{2,63}")
+
+
+def parse_domains(text):
+    """Terima 'a.com, https://b.com/x' dan kembalikan daftar domain unik yang valid."""
+    domains = []
+    for item in re.split(r"[,\s]+", text.lower()):
+        item = re.sub(r"^[a-z]+://", "", item).split("/")[0].split(":")[0]
+        item = item[2:] if item.startswith("*.") else item
+        item = item.strip(".")
+        if not item:
+            continue
+        if not HOSTNAME.fullmatch(item):
+            die(f"Domain tidak valid: {printable(item)}")
+        if item not in domains:
+            domains.append(item)
+    return domains
+
+
+def parse_excludes(values):
+    """'admin.a.com, *.dev.a.com' -> [(host, hanya_anaknya), ...]"""
+    rules = []
+    for item in re.split(r"[,\s]+", ",".join(values or [])):
+        only_children = item.startswith("*.")
+        rules += [(host, only_children) for host in parse_domains(item)]
+    return rules
+
+
+def apply_excludes(hosts, rules, domains):
+    """Kembalikan (host yang dipindai, host yang dikecualikan, aturan yang tidak cocok apa pun)."""
+    skipped, unused = set(), []
+    for host, only_children in rules:
+        hit = {h for h in hosts if h.endswith("." + host)}
+        if host in domains and not only_children:
+            hit = set()  # domain target sendiri: hanya host itu, bukan semua subdomainnya
+        if not only_children:
+            hit |= hosts & {host}
+        if not hit:
+            unused.append(("*." if only_children else "") + host)
+        skipped |= hit
+    return hosts - skipped, skipped, unused
+
+
+def run_source(cmd, env):
+    """Kembalikan (baris output, pesan error). Hasil parsial tetap dipakai."""
+    try:
+        res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, timeout=SOURCE_TIMEOUT)
+        out, error = res.stdout, None
+        if res.returncode:
+            lines = res.stderr.decode(errors="ignore").strip().splitlines()
+            error = printable(lines[-1])[:150] if lines else f"exit code {res.returncode}"
+    except subprocess.TimeoutExpired as e:
+        out, error = e.stdout or b"", "waktu habis"
+    except OSError as e:
+        out, error = b"", str(e)
+    return out.decode(errors="ignore").splitlines(), error
+
+
+def certspotter(domain):
+    """Catatan sertifikat yang sama dari layanan lain. None bila tidak bisa diakses."""
+    names, after = [], ""
+    for _ in range(5):  # tanpa akun jumlah permintaannya dibatasi
+        status, body = http("https://api.certspotter.com/v1/issuances?include_subdomains=true&expand=dns_names"
+                            f"&domain={domain}{after}", timeout=45)
+        try:
+            page = json.loads(body) if status == 200 else None
+            if page is None:
+                return names or None
+            if not page:
+                break
+            names += [n for e in page for n in e["dns_names"]]
+            after = f"&after={page[-1]['id']}"
+        except (ValueError, KeyError, TypeError):
+            return names or None
+    return names
+
+
+def crtsh(domain):
+    """Kembalikan (nama, error, catatan). crt.sh sering gangguan, jadi ada penggantinya."""
+    status = 0
+    for wait in (0, 6, 15):  # jeda pendek justru dibalas 429
+        time.sleep(wait)
+        status, body = http(f"https://crt.sh/?q=%25.{domain}&output=json", timeout=45)
+        if status == 200:
+            try:
+                return [n for e in json.loads(body) for n in e.get("name_value", "").splitlines()], None, ""
+            except (ValueError, AttributeError, TypeError):
+                pass
+    names = certspotter(domain)
+    reason = f"error {status}" if status not in (0, 200) else "tidak merespons"
+    if names is None:
+        return [], f"server crt.sh {reason}, penggantinya juga tidak bisa diakses", ""
+    return names, None, f" {GREY}(crt.sh {reason}, diganti certspotter){RESET}"
+
+
+def enumerate_domain(domain, paths, cfg):
+    env = {**os.environ, "PDCP_API_KEY": cfg["PDCP_API_KEY"]}
+    commands = {
+        "assetfinder": ["--subs-only", domain],
+        "subfinder": ["-d", domain, "-silent"],
+        "chaos": ["-d", domain, "-silent"],
+    }
+    if not cfg["PDCP_API_KEY"]:
+        del commands["chaos"]
+    subs = {domain}
+    verbose(title, domain)
+    with Spinner(f"Mencari subdomain {domain}") as spin, ThreadPoolExecutor(4) as pool:
+        jobs = {pool.submit(run_source, [paths[name], *args], env): name
+                for name, args in commands.items() if paths[name]}
+        jobs[pool.submit(crtsh, domain)] = "crt.sh"
+        for job in as_completed(jobs):
+            lines, error, *extra = job.result()
+            names = {re.sub(r"^\*\.", "", line.strip().lower()).rstrip(".") for line in lines}
+            names = {n for n in names
+                     if (n == domain or n.endswith("." + domain)) and HOSTNAME.fullmatch(n)}
+            subs |= names
+            note = f" ({error})" if error else ""
+            if error or VERBOSE:
+                spin.log(warn if error else ok, f"{jobs[job]:<12}{len(names)} subdomain{note}{''.join(extra)}")
+    ok(f"{'Subdomain':<12}{BOLD}{len(subs)}{RESET} host {GREY}({domain}){RESET}")
+    return subs
+
+
+# ─────────────────────────── httpx & Nuclei ───────────────────────────
+
+def probe(hosts_file, live_file, httpx, rate_limit):
+    verbose(title, "httpx")
+    verbose(print, f"      Rate limit {BOLD}{rate_limit} req/s{RESET}")
+    with Spinner("Mengecek host yang hidup"):
+        res = subprocess.run([httpx, "-l", str(hosts_file), "-silent", "-o", str(live_file),
+                              "-rate-limit", str(rate_limit)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE, text=True, errors="ignore")
+    if res.returncode:
+        die(f"httpx error:\n{res.stderr.strip()[-800:]}")
+    return len(live_file.read_text().split()) if live_file.exists() else 0
+
+
+CSV_HEADER = ["severity", "template", "name", "type", "matched_at", "extracted", "timestamp"]
+
+
+def parse_hit(line):
+    """Satu baris JSON Nuclei -> (kunci unik, baris CSV, data laporan), atau None."""
+    try:
+        hit = json.loads(line)
+        info = hit["info"]
+        row = [info["severity"], hit["template-id"], info["name"], hit.get("type", ""),
+               hit.get("matched-at") or hit.get("host", ""),
+               "; ".join(map(str, hit.get("extracted-results") or [])), hit.get("timestamp", "")]
+        cvss = (info.get("classification") or {}).get("cvss-score")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    row = [printable(v) for v in row]
+    unique = (row[1], hit.get("matcher-name"), hit.get("extractor-name"), row[4])
+    return unique, row, {
+        "severity": row[0], "template": row[1], "name": row[2], "url": row[4], "extracted": row[5],
+        "cvss": cvss, "description": info.get("description"), "remediation": info.get("remediation"),
+        "reference": info.get("reference"), "curl": hit.get("curl-command")}
+
+
+def list_templates(out, nuclei, env, log):
+    """Daftar template untuk scan ini. Disimpan supaya urutannya sama saat dilanjutkan."""
+    path = out / "detail/template.txt"
+    if not path.exists():
+        with Spinner("Menyiapkan template Nuclei"):
+            res = subprocess.run([nuclei, "-tl", "-s", ",".join(SEVERITY), "-nc"], env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        log.write(res.stderr)
+        names = sorted({line.strip() for line in res.stdout.splitlines() if line.strip().endswith((".yaml", ".yml"))})
+        names = [name for name in names if not name.startswith(UNUSED_TEMPLATES)]
+        if not names:
+            return []
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
+        tmp.replace(path)
+    return path.read_text(encoding="utf-8").split("\n")[:-1]
+
+
+def upload_findings(out, state, nuclei, cfg, args):
+    """Unggah temuan yang belum terkirim ke dashboard. Kembalikan keterangannya."""
+    if args.no_cloud:
+        return f"{GREY}- tidak diunggah (--no-cloud){RESET}"
+    if not cfg["PDCP_API_KEY"]:
+        return f"{GREY}- tidak aktif (opsional, atur: bob-hunter --setup){RESET}"
+    raw = out / "detail/temuan.jsonl"
+    lines = raw.read_text(encoding="utf-8").splitlines(True) if raw.exists() else []
+    fresh = lines[state["terunggah"]:]
+    if fresh:
+        part = out / "detail/unggah.jsonl"
+        part.write_text("".join(fresh), encoding="utf-8")
+        cmd = [nuclei, "-dashboard-upload", str(part), "-scan-name", f"bob-hunter {out.name}", "-duc", "-nc"]
+        scan_id = re.search(r"/scans/([\w-]+)", state["dashboard"])
+        if scan_id:
+            cmd += ["-scan-id", scan_id[1]]
+        try:
+            with Spinner("Mengunggah temuan ke dashboard"):
+                res = subprocess.run(cmd, env={**os.environ, "PDCP_API_KEY": cfg["PDCP_API_KEY"]}, timeout=180,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, errors="replace")
+            output = res.stdout
+        except (OSError, subprocess.SubprocessError) as e:
+            output = str(e)
+        part.unlink()
+        link = re.search(r"view scan results at (https?://\S+)", output)
+        failed = re.search(r".*(?:ailed to upload|could not|Could not|configure API key).*", output)
+        if failed or not link:
+            reason = failed[0] if failed else "tidak ada jawaban dari dashboard"
+            warn(f"Unggah ke dashboard gagal: {printable(reason).strip()[:300]}")
+            return f"{RED}✗ gagal terkirim{RESET}"
+        state.update(dashboard=link[1], terunggah=len(lines))
+        save_state(out, state)
+    return f"{GREEN}✓ terkirim{RESET} {state['dashboard']}" if state["dashboard"] else NOTHING_TO_UPLOAD
+
+
+def scan(live_file, out, nuclei, cfg, args, state):
+    """Jalankan Nuclei per kelompok template dan catat kemajuannya di `state`.
+
+    Kelompok baru dicatat selesai setelah Nuclei menuntaskannya, jadi scan yang berhenti karena
+    apa pun bisa dilanjutkan tanpa ada yang terlewat. Fitur -resume Nuclei tidak dipakai karena
+    kadang menandai template selesai padahal belum diperiksa.
+    Kembalikan (daftar temuan, status scan).
+    """
+    verbose(title, "Nuclei")
+    settings = nuclei_settings()
+    verbose(print, f"      Rate limit {BOLD}{args.rate_limit} req/s{RESET}, concurrency {BOLD}"
+          f"{args.concurrency}{RESET}, bulk size {settings['bulk-size']}, timeout {settings['timeout']}s, "
+          f"retries {settings['retries']}\n      Severity {','.join(SEVERITY)}")
+    env = {**os.environ, "PDCP_API_KEY": cfg["PDCP_API_KEY"]}
+    raw_file, batch_file = out / "detail/temuan.jsonl", out / "detail/kelompok.txt"
+    findings, rows, seen, tail = [], [], set(), deque(maxlen=5)
+    previous = raw_file.read_text(encoding="utf-8").splitlines(True) if raw_file.exists() else []
+    if previous and not previous[-1].endswith("\n"):  # terpotong saat komputer mati
+        previous.pop()
+        raw_file.write_text("".join(previous), encoding="utf-8")
+    for line in previous:
+        hit = parse_hit(line)
+        if hit:
+            seen.add(hit[0])
+            rows.append(hit[1])
+            findings.append(hit[2])
+
+    with (out / "detail/nuclei.log").open("a", encoding="utf-8") as log, raw_file.open("a", encoding="utf-8") as raw, \
+            report_file(out, "csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+
+        def write_row(row):
+            # Awalan ' mencegah isi dari target dibaca sebagai rumus oleh Excel.
+            writer.writerow(["'" + v if v[:1] in ("=", "+", "-", "@") else v for v in row])
+
+        writer.writerow(CSV_HEADER)
+        for row in rows:
+            write_row(row)
+        f.flush()
+        try:
+            templates = list_templates(out, nuclei, env, log)
+        except KeyboardInterrupt:
+            return findings, "dihentikan"
+        total = state["template"] = len(templates)
+        if not total:
+            print(f"  {RED}[✗] Template Nuclei tidak bisa disiapkan, cek internet.{RESET}")
+            return findings, "gagal"
+        # Kira-kira 10 menit per kelompok, jadi paling banyak sebanyak itu yang diulang saat dilanjutkan.
+        size = max(40, min(400, args.rate_limit * 600 // max(1, state["hidup"])))
+        proc = None
+
+        def progress(proc, spin, done, count):
+            for line in proc.stderr:
+                try:
+                    s = json.loads(line)
+                    now = done + count * min(100, int(s["percent"])) // 100
+                    spin.text = (f"Nuclei  {now * 100 // total}% | {now}/{total} template | "
+                                 f"{s['rps']} req/s | {len(findings)} temuan")
+                except (ValueError, KeyError, TypeError):
+                    log.write(line)
+                    text = printable(re.sub(r"\033\[[\d;]*m", "", line)).strip()
+                    if text:
+                        tail.append(text)
+
+        def consume(spin):
+            for line in proc.stdout:
+                hit = parse_hit(line)
+                if not hit or hit[0] in seen:
+                    continue
+                seen.add(hit[0])
+                raw.write(line if line.endswith("\n") else line + "\n")
+                raw.flush()
+                findings.append(hit[2])
+                write_row(hit[1])
+                f.flush()
+                if VERBOSE:
+                    spin.log(print, finding_line(hit[2]))
+            return proc.wait()
+
+        done = min(state["selesai"], total)
+        with Spinner(f"Nuclei  {done * 100 // total}% | {done}/{total} template") as spin:
+            try:
+                while done < total:
+                    batch = templates[done:done + size]
+                    batch_file.write_text("".join(f"{name}\n" for name in batch), encoding="utf-8")
+                    cmd = [nuclei, "-l", str(live_file), "-t", str(batch_file), "-s", ",".join(SEVERITY),
+                           "-rate-limit", str(args.rate_limit), "-c", str(args.concurrency),
+                           "-bulk-size", str(settings["bulk-size"]), "-timeout", str(settings["timeout"]),
+                           "-retries", str(settings["retries"]), "-duc", "-jsonl", "-stats", "-stats-json",
+                           "-stats-interval", "2"]
+                    tail.clear()
+                    # Sesi sendiri, supaya Ctrl+C hanya diterima bob-hunter.
+                    proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                            encoding="utf-8", errors="replace")
+                    reader = threading.Thread(target=progress, args=(proc, spin, done, len(batch)), daemon=True)
+                    reader.start()
+                    code = consume(spin)
+                    reader.join(5)
+                    if code and not any("no templates provided" in line for line in tail):
+                        spin.log(print, f"  {RED}[✗] Nuclei error (exit {code}):{RESET}\n      " + "\n      ".join(tail))
+                        return findings, "gagal"
+                    done += len(batch)
+                    state["selesai"], state["temuan"] = done, len(findings)
+                    save_state(out, state)
+                    spin.text = f"Nuclei  {done * 100 // total}% | {done}/{total} template | {len(findings)} temuan"
+            except KeyboardInterrupt:
+                spin.text = "Menghentikan Nuclei"
+                if proc and proc.poll() is None:
+                    threading.Timer(5, proc.kill).start()
+                    try:
+                        proc.send_signal(signal.SIGINT)
+                        consume(spin)
+                    except KeyboardInterrupt:
+                        proc.kill()
+                        proc.wait()
+                return findings, "dihentikan"
+    batch_file.unlink(missing_ok=True)
+    return findings, "selesai"
+
+
+# ─────────────────────────── Riwayat scan ───────────────────────────
+
+def save_state(out, state):
+    save_config(state, out / "detail/status.json")
+
+
+def load_state(out):
+    """Catatan scan di folder hasil, atau None bila bukan hasil scan yang bisa dibaca."""
+    try:
+        state = json.loads((out / "detail/status.json").read_text())
+        return state if isinstance(state["domain"], list) and state["domain"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def lock_scan(out):
+    """Kunci folder hasil selama dipindai. None bila sedang dipakai terminal lain."""
+    lock = (out / "detail/.kunci").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+    except OSError:
+        lock.close()
+        return None
+
+
+def load_history():
+    """[(folder, catatan, status)] dari yang terbaru; folder yang sudah dihapus dilewati."""
+    try:
+        paths = [Path(p) for p in json.loads(HISTORY.read_text())]
+    except (OSError, ValueError, TypeError):
+        paths = []
+    history = []
+    for out in paths:
+        state = load_state(out)
+        if state:
+            status = state["status"]
+            if status == "berjalan":
+                lock = lock_scan(out)
+                status = "terputus" if lock else "berjalan"
+                if lock:
+                    lock.close()
+            history.append((out, state, status))
+    return history
+
+
+def save_history(paths):
+    HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    save_config([str(p) for p in paths][:100], HISTORY)
+
+
+def resumable(status):
+    return status in ("dihentikan", "terputus", "gagal")
+
+
+def percent(state):
+    return state["selesai"] * 100 // state["template"] if state["template"] else 0
+
+
+def scan_name(state):
+    more = len(state["domain"]) - 1
+    return state["domain"][0] + (f" +{more}" if more else "")
+
+
+def pick(entries, header, chosen=0):
+    """Menu panah atas/bawah. Kembalikan nomor pilihan, atau None bila keluar."""
+    drawn = 0
+    while True:
+        rows = max(3, shutil.get_terminal_size().lines - len(header) - 4)
+        first = max(0, min(chosen - rows // 2, len(entries) - rows))
+        items = [f"  {CYAN}❯{RESET} {BOLD}{text}{RESET}" if i == chosen else f"    {text}" for i, text in enumerate(entries)]
+        lines = header + items[first:first + rows]
+        print((f"\033[{drawn}A" if drawn else "") + "\r\033[J" + "\n".join(lines), flush=True)
+        drawn, key = len(lines), read_key()
+        if key in ("up", "down"):
+            chosen = (chosen + (1 if key == "down" else -1)) % len(entries)
+        elif key in ("enter", "quit"):
+            print(f"\033[{drawn}A\r\033[J", end="", flush=True)
+            return chosen if key == "enter" else None
+
+
+def history_menu():
+    """--history: daftar scan. Kembalikan folder yang dipilih untuk dilanjutkan, atau None."""
+    title("Riwayat scan")
+    history = load_history()
+    if not history:
+        print(f"  Belum ada riwayat. Mulai scan dengan: {CYAN}bob-hunter{RESET}\n")
+        return None
+
+    def describe(item):
+        _, state, status = item
+        color = GREEN if status == "selesai" else CYAN if status == "berjalan" else YELLOW
+        note = status if status == "selesai" else f"{status} {percent(state)}%"
+        name = scan_name(state)
+        return (f"{name if len(name) <= 28 else name[:27] + '…':<28}  {GREY}{state['mulai']}{RESET}  "
+                f"{color}{note:<16}{RESET}{state['temuan']} temuan")
+
+    if not (TTY and sys.stdin.isatty()):
+        print("\n".join("  " + describe(item) for item in history) + "\n")
+        return None
+    chosen = 0
+    while history:
+        chosen = pick([describe(item) for item in history],
+                      [f"  {GREY}Panah atas/bawah: pilih   Enter: buka   q: keluar{RESET}", ""], min(chosen, len(history) - 1))
+        if chosen is None:
+            break
+        out, state, status = history[chosen]
+        actions = (["Lanjutkan scan"] if resumable(status) else []) + [
+            "Lihat temuan", "Hapus dari riwayat (folder hasil tetap ada)", "Kembali"]
+        choice = pick(actions, [f"  {describe(history[chosen])}", f"  {GREY}{out}{RESET}", ""])
+        action = actions[choice] if choice is not None else "Kembali"
+        if action == "Lanjutkan scan":
+            return out
+        if action == "Lihat temuan":
+            raw = out / "detail/temuan.jsonl"
+            hits = [hit[2] for hit in map(parse_hit, raw.read_text(encoding="utf-8").splitlines()) if hit] if raw.exists() else []
+            print(f"  {BOLD}{', '.join(state['domain'])}{RESET}")
+            show_findings(hits, report_file(out, "txt"))
+            print(f"\n  Laporan: {out}/\n")
+            return None
+        if action.startswith("Hapus"):
+            del history[chosen]
+            save_history(item[0] for item in history)
+    if not history:
+        print("  Riwayat kosong.")
+    print()
+    return None
+
+
+# ─────────────────────────── Laporan ───────────────────────────
+
+NOTHING_TO_UPLOAD = "- tidak ada temuan untuk diunggah"
+SECOND_LEVEL = {"co", "com", "net", "org", "ac", "sch", "go", "gov", "or", "web", "my", "biz", "desa", "mil", "edu"}
+
+
+def report_file(out, ext):
+    """hasil-test-2/ -> hasil-test-2/laporan-test-2.csv, supaya nama berkas tiap scan berbeda."""
+    return out / f"laporan-{out.name[len('hasil-'):]}.{ext}"
+
+
+def finding_line(hit):
+    return (f"  {SEV_COLOR.get(hit['severity'], '')}{'[' + hit['severity'] + ']':<11}{RESET}"
+            f"{hit['name']} {GREY}→{RESET} {hit['url']}")
+
+
+def show_findings(findings, report):
+    title(f"Temuan ({len(findings)})")
+    if not findings:
+        print("  Tidak ada temuan.")
+    for hit in sorted(findings, key=severity_order)[:MAX_SHOWN]:
+        print(finding_line(hit))
+    if len(findings) > MAX_SHOWN:
+        print(f"  {GREY}... {len(findings) - MAX_SHOWN} lagi ada di {report.name}{RESET}")
+
+
+def severity_order(hit):
+    return SEVERITY.index(hit["severity"]) if hit["severity"] in SEVERITY else 99
+
+
+def result_folder(parent, domain):
+    """test.com -> hasil-test. Bila sudah ada dipakai hasil-test-2 dst, hasil lama tidak ditimpa."""
+    labels = re.sub(r"^www\.(?=.+\.)", "", domain).split(".")
+    drop = 2 if len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in SECOND_LEVEL else 1
+    base = "hasil-" + ".".join(labels[:-drop])
+    parent.mkdir(parents=True, exist_ok=True)
+    number = 1
+    while True:
+        out = parent / (base if number == 1 else f"{base}-{number}")
+        try:
+            out.mkdir()
+        except FileExistsError:
+            number += 1
+            continue
+        (out / "detail").mkdir()
+        return out
+
+
+def write_report(path, summary, findings, live_urls, hosts):
+    """Laporan lengkap dalam teks biasa supaya bisa dibuka di HP maupun terminal."""
+    line = "=" * 70
+    parts = [line, "LAPORAN BOB-HUNTER", line, *(f"{k:<9}: {v}" for k, v in summary), "", line,
+             f"TEMUAN ({len(findings)})", line]
+    for i, hit in enumerate(findings, 1):
+        parts.append(f"\n{i}. [{hit['severity'].upper()}] {hit['name']}")
+        ref = hit["reference"]
+        fields = (("URL", hit["url"]), ("Template", hit["template"]), ("CVSS", hit["cvss"]),
+                  ("Data", hit["extracted"]), ("Deskripsi", hit["description"]),
+                  ("Perbaikan", hit["remediation"]),
+                  ("Referensi", ", ".join(map(str, ref)) if isinstance(ref, list) else ref),
+                  ("Uji ulang", hit["curl"]))
+        parts += [f"   {k:<10}: {' '.join(printable(v).split())}" for k, v in fields if v]
+    if not findings:
+        parts.append("\nTidak ada temuan.")
+    parts += ["", line, f"URL HIDUP ({len(live_urls)})", line, *live_urls,
+              "", line, f"SUBDOMAIN ({len(hosts)})", line, *hosts, "",
+              "Hasil otomatis bisa keliru, periksa manual sebelum dilaporkan."]
+    path.write_text("\n".join(parts) + "\n", encoding="utf-8")
+
+
+# ─────────────────────────── Program utama ───────────────────────────
+
+def positive(text):
+    # Terima juga bentuk "--rate limit=20".
+    value = re.sub(r"^limit=", "", text)
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"harus angka 1 atau lebih, bukan '{value}'")
+    return int(value)
+
+
+def parse_args():
+    settings = nuclei_settings()
+    p = argparse.ArgumentParser(
+        prog="bob-hunter", usage="bob-hunter [opsi]", add_help=False,
+        formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(prog, max_help_position=32),
+        description="Recon subdomain + scan Nuclei otomatis untuk bug bounty.",
+        epilog="""contoh:
+  bob-hunter                                mulai, domain akan ditanya
+  bob-hunter -d contoh.com                  scan satu domain
+  bob-hunter -d contoh.com,contoh.id        scan beberapa domain
+  bob-hunter -d contoh.com --rate-limit=20  ubah rate limit sekali ini
+  bob-hunter --history                      riwayat scan, lihat atau lanjutkan
+  bob-hunter --resume                       lanjutkan scan yang terhenti
+  bob-hunter --nuclei                       menu pengaturan Nuclei
+  bob-hunter -d contoh.com --exclude 'admin.contoh.com,*.dev.contoh.com'
+  bob-hunter -v                             tampilkan rincian prosesnya
+  bob-hunter --tools                        cek tools dan cara pasang manual
+  bob-hunter --update                       perbarui ke versi terbaru
+  bob-hunter --setup                        ganti token & API key
+  bob-hunter --uninstall                    hapus bersih dari komputer ini
+
+Scan hanya target yang masuk scope program atau yang Anda punya izinnya.""")
+    parser, p = p, p.add_argument_group("opsi")
+    p.add_argument("-h", "--help", action="help", help="tampilkan bantuan ini")
+    p.add_argument("-d", "--domain", help="domain target, pisahkan dengan koma (kosong = ditanya)")
+    p.add_argument("-rl", "--rate-limit", "--rate", type=positive, default=settings["rate-limit"], metavar="N",
+                   help=f"request per detik untuk httpx dan Nuclei (sekarang {settings['rate-limit']})")
+    p.add_argument("-e", "--exclude", action="append", metavar="HOST",
+                   help="host di luar scope beserta subdomainnya, pisahkan dengan koma")
+    p.add_argument("-c", "--concurrency", type=positive, default=settings["concurrency"], metavar="N",
+                   help=f"template Nuclei bersamaan (sekarang {settings['concurrency']})")
+    p.add_argument("-o", "--output", type=Path, default=Path("."), metavar="DIR",
+                   help="tempat folder hasil dibuat (default folder saat ini)")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="tampilan lengkap: lokasi tools, hasil per sumber, pengaturan")
+    p.add_argument("--nuclei", action="store_true",
+                   help="atur kecepatan scan Nuclei lewat menu, tersimpan untuk seterusnya")
+    p.add_argument("--history", action="store_true", help="riwayat scan: lihat temuan atau lanjutkan yang terhenti")
+    p.add_argument("--resume", action="store_true", help="lanjutkan scan terakhir yang belum selesai")
+    p.add_argument("--no-cloud", action="store_true",
+                   help="jangan unggah temuan ke dashboard ProjectDiscovery")
+    p.add_argument("--tools", action="store_true",
+                   help="cek semua tools sudah siap atau belum, dan cara manualnya")
+    p.add_argument("--update", action="store_true", help="perbarui bob-hunter ke versi terbaru")
+    p.add_argument("--setup", action="store_true", help="isi ulang token & API key")
+    p.add_argument("--uninstall", action="store_true",
+                   help="hapus semua tools, konfigurasi, dan token yang dibuat bob-hunter")
+    p.add_argument("--version", action="version", version=f"bob-hunter {VERSION}",
+                   help="tampilkan versi")
+    return parser.parse_args()
+
+
+def show_status(cfg, paths, args, new_version, unfinished):
+    def optional(active):
+        return f"{GREEN}✓ aktif{RESET}" if active else f"{GREY}- belum diatur (opsional){RESET}"
+
+    missing = [name for name, path in paths.items() if not path]
+    tools = (f"{RED}✗ belum siap: {', '.join(missing)}{RESET}  cek: {CYAN}bob-hunter --tools{RESET}"
+             if missing else f"{GREEN}✓ siap{RESET}")
+    dashboard = f"{GREY}- dimatikan (--no-cloud){RESET}" if args.no_cloud else optional(cfg["PDCP_API_KEY"])
+    print(f"\n  Tools      {tools}\n"
+          f"  Telegram   {optional(cfg['TELEGRAM_BOT_TOKEN'] and cfg['TELEGRAM_CHAT_ID'])}\n"
+          f"  Dashboard  {dashboard}\n\n"
+          f"  {GREY}Bantuan lengkap :{RESET} {CYAN}bob-hunter -h{RESET}\n"
+          f"  {GREY}Tampilan lengkap:{RESET} {CYAN}bob-hunter -v{RESET}")
+    if unfinished:
+        out, state, _ = unfinished
+        print(f"\n  {YELLOW}[!]{RESET} Scan belum selesai: {BOLD}{scan_name(state)}{RESET} ({percent(state)}%)\n"
+              f"      Lanjutkan: {CYAN}bob-hunter --resume{RESET}   Semua: {CYAN}bob-hunter --history{RESET}")
+    if new_version:
+        print(f"\n  {YELLOW}[!]{RESET} Ada versi baru. Perbarui dengan: {CYAN}bob-hunter --update{RESET}")
+    print()
+
+
+def main():
+    global VERBOSE
+    args = parse_args()
+    VERBOSE = args.verbose
+    if args.uninstall:
+        return uninstall()
+    if args.nuclei:
+        return nuclei_menu()
+    if args.update:
+        return update()
+    if args.tools:
+        migrate()
+        return show_tools()
+    domains = parse_domains(args.domain) if args.domain else []
+    parse_excludes(args.exclude)  # hentikan sejak awal bila salah tulis
+    resume = None
+    if args.history:
+        resume = history_menu()
+        if not resume:
+            return 0
+    new_version = UpdateCheck()
+    banner()
+    migrate()
+    link_command()
+    cfg = load_credentials(args.setup)
+    paths, problems = ensure_tools()
+    if any(needed and not paths[name] for name, (_, needed) in TOOLS.items()):
+        install_help(paths, problems)
+        return 1
+
+    unfinished = next((item for item in load_history() if resumable(item[2])), None)
+    if args.resume:
+        if not unfinished:
+            die("Tidak ada scan yang bisa dilanjutkan. Lihat riwayat: bob-hunter --history")
+        resume = unfinished[0]
+    show_status(cfg, paths, args, new_version.ready(), None if resume or domains else unfinished)
+    if resume:
+        return run_scan(resume, load_state(resume), cfg, paths, args)
+    if not domains:
+        domains = parse_domains(input(f"  {BOLD}{CYAN}Masukkan domain (pisahkan dengan koma):{RESET} "))
+        print()
+    if not domains:
+        die("Domain tidak boleh kosong.")
+
+    out = result_folder(args.output, domains[0]).resolve()
+    state = {"domain": domains, "exclude": args.exclude or [], "mulai": time.strftime("%Y-%m-%d %H:%M"),
+             "status": "berjalan", "durasi": 0, "dikecualikan": [], "hidup": None, "template": 0, "selesai": 0,
+             "temuan": 0, "dashboard": "", "terunggah": 0}
+    save_state(out, state)
+    save_history([out, *(item[0] for item in load_history())])
+    return run_scan(out, state, cfg, paths, args)
+
+
+def find_hosts(out, state, cfg, paths, args):
+    """Tahap subdomain dan httpx. Hasilnya disimpan supaya tidak diulang saat dilanjutkan."""
+    domains, excludes = state["domain"], parse_excludes(state["exclude"])
+    hosts, skipped, unused = set(), set(), None
+    for domain in domains:
+        subs, dropped, idle = apply_excludes(enumerate_domain(domain, paths, cfg), excludes, domains)
+        skipped |= dropped
+        unused = idle if unused is None else [rule for rule in unused if rule in idle]
+        (out / f"detail/{domain}.txt").write_text("".join(f"{h}\n" for h in sorted(subs)))
+        hosts |= subs
+    hosts -= skipped
+    if skipped:
+        ok(f"{'Exclude':<12}{BOLD}{len(skipped)}{RESET} host tidak dipindai")
+    if unused:
+        warn(f"Exclude tidak cocok dengan host mana pun, cek ejaannya: {', '.join(unused)}")
+    hosts_file = out / "detail/semua-subdomain.txt"
+    hosts_file.write_text("".join(f"{h}\n" for h in sorted(hosts)))
+    live_file = out / "detail/url-hidup.txt"
+    live_file.unlink(missing_ok=True)
+    live = probe(hosts_file, live_file, paths["httpx"], args.rate_limit) if hosts else 0
+    state.update(hidup=live, dikecualikan=sorted(skipped))
+    save_state(out, state)
+
+
+def run_scan(out, state, cfg, paths, args):
+    """Jalankan scan baru atau lanjutkan yang terhenti, lalu buat laporannya."""
+    lock = lock_scan(out)
+    if not lock:
+        die("Scan ini sedang berjalan di terminal lain.")
+    names, start, before = ", ".join(state["domain"]), time.time(), state["durasi"]
+    resumed = state["hidup"] is not None or before > 0
+    if resumed:
+        ok(f"Melanjutkan {BOLD}{names}{RESET} dari {percent(state)}%")
+    state["status"] = "berjalan"
+    save_state(out, state)
+    findings, status = [], "selesai"
+    try:
+        notify(cfg, f"▶️ Pemindaian {names} dilanjutkan dari {percent(state)}%" if resumed
+               else f"🚀 Pemindaian {names} dimulai...")
+        if state["hidup"] is None:
+            find_hosts(out, state, cfg, paths, args)
+        live_file = out / "detail/url-hidup.txt"
+        if state["hidup"]:
+            ok(f"{'httpx':<12}{BOLD}{state['hidup']}{RESET} URL hidup")
+            findings, status = scan(live_file, out, paths["nuclei"], cfg, args, state)
+        else:
+            warn("Tidak ada host yang hidup, Nuclei dilewati.")
+    except KeyboardInterrupt:
+        state.update(status="dihentikan", durasi=before + max(1, int(time.time() - start)))
+        save_state(out, state)
+        print(f"\n  {YELLOW}[!]{RESET} Dihentikan sebelum tahap Nuclei. Lanjutkan kapan saja: {CYAN}bob-hunter --resume{RESET}\033[?25h\n"
+              if TTY else "\nDihentikan.", flush=True)
+        os._exit(130)  # jangan menunggu sumber subdomain yang masih berjalan
+    state.update(status=status, durasi=before + max(1, int(time.time() - start)), temuan=len(findings))
+    save_state(out, state)
+
+    dashboard = upload_findings(out, state, paths["nuclei"], cfg, args)
+    hosts = (out / "detail/semua-subdomain.txt").read_text().split()
+    live, skipped = state["hidup"], state["dikecualikan"]
+    findings.sort(key=severity_order)
+    counts = Counter(hit["severity"] for hit in findings)
+    found = ", ".join(f"{counts[s]} {s}" for s in SEVERITY if counts[s]) or "tidak ada temuan"
+    colored = ", ".join(f"{SEV_COLOR[s]}{counts[s]} {s}{RESET}" for s in SEVERITY if counts[s])
+    mins, secs = divmod(state["durasi"], 60)
+    summary = (f"{status} di {percent(state)}%" if resumable(status) else status) + f" ({mins}m {secs}s)"
+    plain_dashboard = re.sub(r"\033\[[\d;]*m", "", dashboard)
+    report = report_file(out, "txt")
+    write_report(report, [
+        ("Target", names), ("Tanggal", state["mulai"]), ("Status", summary),
+        ("Host", f"{len(hosts)} dipindai, {live} URL hidup"),
+        ("Exclude", f"{len(skipped)} host: {', '.join(skipped)}" if skipped else "-"),
+        ("Temuan", found), ("Dashboard", plain_dashboard)], findings,
+        live_file.read_text().split() if live else [], hosts)
+    files = [report] + ([report_file(out, "csv")] if findings else [])
+    with Spinner("Menyelesaikan laporan"):
+        sent = notify(cfg, f"📜 Scan {names} {summary}.\n{live} URL hidup, temuan: {found}.\n"
+                           f"Dashboard: {plain_dashboard}", files)
+
+    if findings:
+        show_findings(findings, report)
+    title("Ringkasan")
+    print(f"  Status     {summary}\n  Host       {len(hosts)} dipindai, {live} URL hidup"
+          + (f", {len(skipped)} dikecualikan" if skipped else "") + "\n"
+          f"  Temuan     {colored or found}\n  Telegram   {sent}\n  Dashboard  {dashboard}\n"
+          f"  Laporan    {out}/\n             {', '.join(f.name for f in files)}\n")
+    if resumable(status):
+        print(f"  Lanjutkan kapan saja: {CYAN}bob-hunter --resume{RESET}\n")
+    return {"selesai": 0, "gagal": 1, "dihentikan": 130}[status]
+
+
+def stop_gently(*_):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    for signum in (signal.SIGTERM, signal.SIGHUP):  # terminal ditutup: berhenti rapi seperti Ctrl+C
+        if signal.getsignal(signum) != signal.SIG_IGN:
+            signal.signal(signum, stop_gently)
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        print(f"\n{RED}[✗] Dibatalkan.{RESET}\033[?25h" if TTY else "\nDibatalkan.", flush=True)
+        os._exit(130)  # jangan menunggu thread yang masih berjalan
+    except OSError as e:
+        die(f"Gagal membaca atau menulis berkas: {e}. Cek izin folder dan ruang disk.")
